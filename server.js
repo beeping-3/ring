@@ -132,6 +132,15 @@ function handle(socket, msg) {
     send(socket, { type: 'CHAIN', chain: bc.chain });
     send(socket, { type: 'MEMPOOL', txs: bc.mempool });
     send(socket, { type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
+  } else if (msg.type === 'QUERY_UTXO') {
+    const utxos = [];
+    for (const [k, v] of bc.utxo) {
+      if (v.address === msg.address) {
+        const [txHash, idx] = k.split(':');
+        utxos.push({ txHash, index: parseInt(idx), amount: v.amount });
+      }
+    }
+    send(socket, { type: 'UTXO', utxos });
   } else if (msg.type === 'QUERY_BALANCE') {
     let bal = 0;
     for (const [k, v] of bc.utxo) {
