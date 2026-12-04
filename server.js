@@ -2,8 +2,26 @@ const net = require('net');
 const fs = require('fs');
 const crypto = require('crypto');
 
+const DIFFICULTY = 4;
+const REWARD = 30;
+const MAX_PEERS = 8;
+const DATA_FILE = './data.json';
+const PEER_TIMEOUT = 10000;
+
 function sha256(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+function txHash(tx) {
+  return sha256(JSON.stringify({ inputs: tx.inputs, outputs: tx.outputs }));
+}
+
+function blockHash(b) {
+  return sha256(b.index + b.parentHash + JSON.stringify(b.transactions) + b.coinbase + b.nonce);
+}
+
+function utxoKey(txHash, index) {
+  return txHash + ':' + index;
 }
 
 class Blockchain {
@@ -11,58 +29,167 @@ class Blockchain {
     this.chain = [];
     this.mempool = [];
     this.utxo = new Map();
-    this.reward = 30;
+    this.spentInMempool = new Set();
     this.createGenesis();
   }
 
   createGenesis() {
     let nonce = 0;
     let hash = '';
-    while (!hash.startsWith('000')) {
-      hash = sha256(`0genesis${nonce}`);
+    const parent = '0'.repeat(64);
+    while (!hash.startsWith('0'.repeat(DIFFICULTY))) {
+      hash = sha256('0' + parent + nonce);
       nonce++;
     }
-    this.chain.push({ index: 0, hash, nonce: nonce - 1, parentHash: '0'.repeat(64), transactions: [] });
+    this.chain.push({
+      index: 0,
+      parentHash: parent,
+      transactions: [],
+      coinbase: null,
+      nonce: nonce - 1,
+      hash
+    });
   }
 
   getLatest() {
     return this.chain[this.chain.length - 1];
   }
 
+  hasUtxo(key) {
+    return this.utxo.has(key) && !this.spentInMempool.has(key);
+  }
+
   addTx(tx) {
-    if (!tx.hash.startsWith('000')) return false;
-    let totalIn = 0, totalOut = 0;
+    if (!tx || !Array.isArray(tx.inputs) || !Array.isArray(tx.outputs)) return false;
+    if (tx.inputs.length === 0 || tx.outputs.length === 0) return false;
+    if (tx.hash !== txHash(tx)) return false;
+    if (this.mempool.some(t => t.hash === tx.hash)) return false;
+
+    let totalIn = 0;
     for (const i of tx.inputs) {
-      const k = `${i.txHash}:${i.index}`;
-      if (!this.utxo.has(k)) return false;
-      if (this.utxo.get(k).amount !== i.amount) return false;
+      if (!Number.isInteger(i.index) || i.index < 0) return false;
+      const k = utxoKey(i.txHash, i.index);
+      if (!this.hasUtxo(k)) return false;
+      const u = this.utxo.get(k);
+      if (u.amount !== i.amount) return false;
       totalIn += i.amount;
     }
-    for (const o of tx.outputs) totalOut += o.amount;
-    if (totalIn < totalOut) return false;
+
+    let totalOut = 0;
+    for (const o of tx.outputs) {
+      if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
+      if (typeof o.address !== 'string' || !o.address) return false;
+      totalOut += o.amount;
+    }
+
+    if (totalIn !== totalOut) return false;
+
+    for (const i of tx.inputs) this.spentInMempool.add(utxoKey(i.txHash, i.index));
     this.mempool.push(tx);
     return true;
   }
 
   applyBlock(block) {
-    if (block.parentHash !== this.getLatest().hash) return false;
-    if (block.index !== this.getLatest().index + 1) return false;
-    if (!block.hash.startsWith('0'.repeat(block.difficulty || 3))) return false;
+    const latest = this.getLatest();
+    if (block.parentHash !== latest.hash) return false;
+    if (block.index !== latest.index + 1) return false;
+    if (typeof block.nonce !== 'number') return false;
+    if (typeof block.coinbase !== 'string' || !block.coinbase) return false;
+    if (!Array.isArray(block.transactions)) return false;
+
+    const h = blockHash(block);
+    if (h !== block.hash) return false;
+    if (!h.startsWith('0'.repeat(DIFFICULTY))) return false;
+
+    const txHashes = new Set();
+    const usedInputs = new Set();
+    for (const tx of block.transactions) {
+      if (tx.hash !== txHash(tx)) return false;
+      if (txHashes.has(tx.hash)) return false;
+      txHashes.add(tx.hash);
+      let totalIn = 0, totalOut = 0;
+      for (const i of tx.inputs) {
+        const k = utxoKey(i.txHash, i.index);
+        if (!this.utxo.has(k)) return false;
+        if (usedInputs.has(k)) return false;
+        usedInputs.add(k);
+        if (this.utxo.get(k).amount !== i.amount) return false;
+        totalIn += i.amount;
+      }
+      for (const o of tx.outputs) totalOut += o.amount;
+      if (totalIn !== totalOut) return false;
+    }
 
     this.chain.push(block);
-    for (const tx of block.transactions || []) {
-      for (const i of tx.inputs) this.utxo.delete(`${i.txHash}:${i.index}`);
-      tx.outputs.forEach((o, idx) => this.utxo.set(`${tx.hash}:${idx}`, o));
+    for (const tx of block.transactions) {
+      for (const i of tx.inputs) {
+        const k = utxoKey(i.txHash, i.index);
+        this.utxo.delete(k);
+        this.spentInMempool.delete(k);
+      }
+      tx.outputs.forEach((o, idx) => this.utxo.set(utxoKey(tx.hash, idx), { address: o.address, amount: o.amount }));
     }
-    this.utxo.set(`cb:${block.hash}:0`, { address: block.coinbase, amount: this.reward });
-    this.mempool = this.mempool.filter(t => !(block.transactions || []).some(x => x.hash === t.hash));
+    this.utxo.set(utxoKey('cb:' + block.hash, 0), { address: block.coinbase, amount: REWARD });
+
+    const applied = new Set(block.transactions.map(t => t.hash));
+    this.mempool = this.mempool.filter(t => !applied.has(t.hash));
+    this.rebuildSpentMempool();
+    return true;
+  }
+
+  rebuildSpentMempool() {
+    this.spentInMempool = new Set();
+    for (const tx of this.mempool) {
+      for (const i of tx.inputs) this.spentInMempool.add(utxoKey(i.txHash, i.index));
+    }
+  }
+
+  validateChain(chain) {
+    if (!Array.isArray(chain) || chain.length < 1) return false;
+    const g = chain[0];
+    if (g.index !== 0 || g.parentHash !== '0'.repeat(64)) return false;
+    if (!g.hash.startsWith('0'.repeat(DIFFICULTY))) return false;
+    const tmpUtxo = new Map();
+    for (let i = 1; i < chain.length; i++) {
+      const b = chain[i];
+      const prev = chain[i - 1];
+      if (b.index !== prev.index + 1) return false;
+      if (b.parentHash !== prev.hash) return false;
+      if (blockHash(b) !== b.hash) return false;
+      if (!b.hash.startsWith('0'.repeat(DIFFICULTY))) return false;
+      const used = new Set();
+      for (const tx of b.transactions) {
+        if (tx.hash !== txHash(tx)) return false;
+        let totalIn = 0, totalOut = 0;
+        for (const inp of tx.inputs) {
+          const k = utxoKey(inp.txHash, inp.index);
+          if (!tmpUtxo.has(k) || used.has(k)) return false;
+          used.add(k);
+          if (tmpUtxo.get(k).amount !== inp.amount) return false;
+          totalIn += inp.amount;
+        }
+        for (const o of tx.outputs) {
+          if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
+          totalOut += o.amount;
+        }
+        if (totalIn !== totalOut) return false;
+      }
+      for (const tx of b.transactions) {
+        for (const inp of tx.inputs) tmpUtxo.delete(utxoKey(inp.txHash, inp.index));
+        tx.outputs.forEach((o, idx) => tmpUtxo.set(utxoKey(tx.hash, idx), { address: o.address, amount: o.amount }));
+      }
+      tmpUtxo.set(utxoKey('cb:' + b.hash, 0), { address: b.coinbase, amount: REWARD });
+    }
     return true;
   }
 
   replaceChain(newChain) {
     if (!Array.isArray(newChain) || newChain.length <= this.chain.length) return false;
+    if (!this.validateChain(newChain)) return false;
     this.chain = newChain;
     this.rebuildUtxo();
+    this.mempool = [];
+    this.spentInMempool = new Set();
     return true;
   }
 
@@ -70,44 +197,74 @@ class Blockchain {
     this.utxo = new Map();
     for (let i = 1; i < this.chain.length; i++) {
       const b = this.chain[i];
-      for (const tx of b.transactions || []) {
-        for (const input of tx.inputs) this.utxo.delete(`${input.txHash}:${input.index}`);
-        tx.outputs.forEach((o, idx) => this.utxo.set(`${tx.hash}:${idx}`, o));
+      for (const tx of b.transactions) {
+        for (const inp of tx.inputs) this.utxo.delete(utxoKey(inp.txHash, inp.index));
+        tx.outputs.forEach((o, idx) => this.utxo.set(utxoKey(tx.hash, idx), { address: o.address, amount: o.amount }));
       }
-      this.utxo.set(`cb:${b.hash}:0`, { address: b.coinbase, amount: this.reward });
+      this.utxo.set(utxoKey('cb:' + b.hash, 0), { address: b.coinbase, amount: REWARD });
     }
+  }
+
+  listUtxo(address) {
+    const out = [];
+    for (const [k, v] of this.utxo) {
+      if (v.address !== address) continue;
+      if (this.spentInMempool.has(k)) continue;
+      const sep = k.lastIndexOf(':');
+      const h = k.substring(0, sep);
+      const idx = parseInt(k.substring(sep + 1));
+      out.push({ txHash: h, index: idx, amount: v.amount });
+    }
+    return out;
+  }
+
+  balance(address) {
+    let b = 0;
+    for (const [, v] of this.utxo) if (v.address === address) b += v.amount;
+    return b;
   }
 }
 
 const bc = new Blockchain();
-const PEERS = process.argv.slice(3).filter(a => a.includes(':'));
 const PORT = parseInt(process.argv[2] || '3001');
-const MAX_PEERS = 8;
+const PEERS = process.argv.slice(3).filter(a => a.includes(':'));
 const sockets = new Set();
 const peers = new Map();
 
-if (fs.existsSync('./data.json')) {
+if (fs.existsSync(DATA_FILE)) {
   try {
-    const d = JSON.parse(fs.readFileSync('./data.json'));
-    bc.chain = d.chain;
-    bc.utxo = new Map(d.utxo);
-    console.log(`Loaded ${bc.chain.length} blocks from disk`);
-  } catch (e) {}
+    const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    if (Array.isArray(d.chain) && d.chain.length > 0 && bc.validateChain(d.chain)) {
+      bc.chain = d.chain;
+      bc.rebuildUtxo();
+      console.log('Loaded ' + bc.chain.length + ' blocks');
+    } else {
+      console.log('Saved chain invalid, starting fresh');
+    }
+  } catch (e) {
+    console.log('Load error: ' + e.message);
+  }
 }
 
 function save() {
-  fs.writeFileSync('./data.json', JSON.stringify({
-    chain: bc.chain,
-    utxo: Array.from(bc.utxo.entries())
-  }));
+  const tmp = DATA_FILE + '.tmp';
+  const data = JSON.stringify({ chain: bc.chain });
+  fs.writeFileSync(tmp, data);
+  fs.renameSync(tmp, DATA_FILE);
 }
 
 function send(sock, msg) {
+  if (sock.destroyed) return;
   try { sock.write(JSON.stringify(msg) + '\n'); } catch (e) {}
 }
 
-function broadcast(msg) {
-  for (const s of sockets) if (!s.destroyed) send(s, msg);
+function broadcast(msg, except) {
+  for (const s of sockets) if (s !== except && !s.destroyed) send(s, msg);
+}
+
+function miningStartPayload() {
+  const l = bc.getLatest();
+  return { type: 'MINING_START', lastIndex: l.index, lastHash: l.hash };
 }
 
 function setupSocket(socket) {
@@ -128,71 +285,77 @@ function setupSocket(socket) {
 }
 
 function handle(socket, msg) {
-  if (msg.type === 'QUERY_CHAIN') {
-    send(socket, { type: 'CHAIN', chain: bc.chain });
-    send(socket, { type: 'MEMPOOL', txs: bc.mempool });
-    send(socket, { type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
-  } else if (msg.type === 'QUERY_UTXO') {
-    const utxos = [];
-    for (const [k, v] of bc.utxo) {
-      if (v.address === msg.address) {
-        const [txHash, idx] = k.split(':');
-        utxos.push({ txHash, index: parseInt(idx), amount: v.amount });
+  if (!msg || typeof msg.type !== 'string') return;
+  switch (msg.type) {
+    case 'QUERY_CHAIN':
+      send(socket, { type: 'CHAIN', chain: bc.chain });
+      send(socket, { type: 'MEMPOOL', txs: bc.mempool });
+      send(socket, miningStartPayload());
+      break;
+    case 'QUERY_UTXO':
+      send(socket, { type: 'UTXO', utxos: bc.listUtxo(msg.address) });
+      break;
+    case 'QUERY_BALANCE':
+      send(socket, { type: 'BALANCE', balance: bc.balance(msg.address) });
+      break;
+    case 'CHAIN':
+      if (bc.replaceChain(msg.chain)) {
+        save();
+        broadcast({ type: 'CHAIN', chain: bc.chain }, socket);
+        broadcast(miningStartPayload());
       }
-    }
-    send(socket, { type: 'UTXO', utxos });
-  } else if (msg.type === 'QUERY_BALANCE') {
-    let bal = 0;
-    for (const [k, v] of bc.utxo) {
-      if (v.address === msg.address) bal += v.amount;
-    }
-    send(socket, { type: 'BALANCE', balance: bal });
-  } else if (msg.type === 'CHAIN') {
-    if (bc.replaceChain(msg.chain)) {
-      save();
-      broadcast({ type: 'CHAIN', chain: bc.chain });
-    }
-  } else if (msg.type === 'QUERY_PEERS') {
-    const list = Array.from(peers.keys());
-    send(socket, { type: 'PEERS', peers: list });
-  } else if (msg.type === 'PEERS') {
-    if (Array.isArray(msg.peers)) {
-      for (const addr of msg.peers) connectPeer(addr);
-    }
-  } else if (msg.type === 'TX') {
-    if (bc.addTx(msg.tx)) {
-      save();
-      broadcast({ type: 'TX', tx: msg.tx });
-      send(socket, { type: 'OK' });
-    } else {
-      send(socket, { type: 'ERR' });
-    }
-  } else if (msg.type === 'BLOCK') {
-    if (bc.applyBlock(msg.block)) {
-      save();
-      broadcast({ type: 'BLOCK', block: msg.block });
-      broadcast({ type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
-      send(socket, { type: 'OK' });
+      break;
+    case 'QUERY_PEERS':
+      send(socket, { type: 'PEERS', peers: Array.from(peers.keys()) });
+      break;
+    case 'PEERS':
+      if (Array.isArray(msg.peers)) for (const a of msg.peers) connectPeer(a);
+      break;
+    case 'TX':
+      if (bc.addTx(msg.tx)) {
+        save();
+        broadcast({ type: 'TX', tx: msg.tx }, socket);
+        send(socket, { type: 'OK' });
+      } else {
+        send(socket, { type: 'ERR', reason: 'invalid tx' });
+      }
+      break;
+    case 'BLOCK': {
+      const ok = bc.applyBlock(msg.block);
+      if (ok) {
+        save();
+        broadcast({ type: 'BLOCK', block: msg.block }, socket);
+        broadcast(miningStartPayload());
+        send(socket, { type: 'OK' });
+      } else {
+        send(socket, { type: 'ERR', reason: 'invalid block' });
+        send(socket, { type: 'CHAIN', chain: bc.chain });
+        send(socket, miningStartPayload());
+      }
+      break;
     }
   }
 }
 
 function connectPeer(addr) {
   if (!addr || peers.has(addr) || peers.size >= MAX_PEERS) return;
-  const [host, port] = addr.split(':');
-  const socket = net.connect(parseInt(port), host, () => {
+  const idx = addr.lastIndexOf(':');
+  if (idx < 1) return;
+  const host = addr.substring(0, idx);
+  const port = parseInt(addr.substring(idx + 1));
+  if (!host || !Number.isInteger(port)) return;
+  const socket = net.connect(port, host, () => {
     peers.set(addr, socket);
     setupSocket(socket);
     send(socket, { type: 'QUERY_PEERS' });
     send(socket, { type: 'QUERY_CHAIN' });
   });
+  socket.setTimeout(PEER_TIMEOUT);
   socket.on('error', () => peers.delete(addr));
   socket.on('timeout', () => { socket.destroy(); peers.delete(addr); });
+  socket.on('close', () => peers.delete(addr));
 }
 
 const server = net.createServer(socket => setupSocket(socket));
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Node listening on ${PORT}`);
-});
-
+server.listen(PORT, '0.0.0.0', () => console.log('Node listening on ' + PORT));
 PEERS.forEach(addr => connectPeer(addr));
