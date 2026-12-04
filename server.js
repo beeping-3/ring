@@ -2,9 +2,13 @@ const net = require('net');
 const fs = require('fs');
 const crypto = require('crypto');
 
-const PROTOCOL_REWARD = 30;
-const PROTOCOL_DIFFICULTY = 4;
-const MAX_PEERS = 8;
+const TARGET_BLOCK_MS = 30000;
+const DIFFICULTY_WINDOW = 60;
+const REWARD_WINDOW = 100;
+const TOTAL_SUPPLY_PER_WINDOW = 3000;
+const MIN_DIFFICULTY = 3;
+const MAX_DIFFICULTY = 8;
+const MAX_OUTBOUND = 16;
 const MAX_MSG = 1024 * 1024;
 const PEER_TIMEOUT = 10000;
 const PEER_DISCOVERY_INTERVAL = 30000;
@@ -22,8 +26,12 @@ function blockHash(b) {
     b.index + b.parentHash +
     JSON.stringify(b.transactions || []) +
     b.coinbase + (b.coinbaseLock || '') +
-    b.reward + b.difficulty + b.nonce
+    b.reward + b.difficulty + (b.timestamp || 0) + b.nonce
   );
+}
+
+function roundReward(x) {
+  return Math.round(x * 1000) / 1000;
 }
 
 class Blockchain {
@@ -31,42 +39,59 @@ class Blockchain {
     this.chain = [];
     this.mempool = [];
     this.utxo = new Map();
-    this.reward = PROTOCOL_REWARD;
-    this.difficulty = PROTOCOL_DIFFICULTY;
+    this.lockCommits = new Map();
+    this.lockRegistry = new Map();
     this.createGenesis();
+  }
+
+  calculateReward() {
+    if (this.chain.length < 2) return roundReward(TOTAL_SUPPLY_PER_WINDOW / 100);
+    const window = this.chain.slice(-REWARD_WINDOW);
+    const blocks = window.length;
+    if (blocks === 0) return roundReward(TOTAL_SUPPLY_PER_WINDOW / 100);
+    const miners = new Set(window.map(b => b.coinbase)).size;
+    const perBlock = TOTAL_SUPPLY_PER_WINDOW / REWARD_WINDOW;
+    const share = perBlock / Math.max(1, miners);
+    return roundReward(Math.max(0.001, share));
+  }
+
+  nextDifficulty() {
+    if (this.chain.length < 2) return MIN_DIFFICULTY;
+    const latest = this.chain[this.chain.length - 1];
+    const window = this.chain.slice(-DIFFICULTY_WINDOW);
+    if (window.length < 2) return latest.difficulty;
+    const times = window.map(b => b.timestamp || Date.now()).sort((a, b) => a - b);
+    const totalTime = times[times.length - 1] - times[0];
+    const avgTime = totalTime / (times.length - 1);
+    let diff = latest.difficulty;
+    if (avgTime < TARGET_BLOCK_MS * 0.7) diff++;
+    else if (avgTime > TARGET_BLOCK_MS * 1.3) diff--;
+    return Math.max(MIN_DIFFICULTY, Math.min(MAX_DIFFICULTY, diff));
   }
 
   createGenesis() {
     let nonce = 0;
     let hash = '';
-    const prefix = '0'.repeat(this.difficulty);
-    while (!hash.startsWith(prefix)) {
-      hash = sha256('0genesis' + this.reward + this.difficulty + nonce);
+    const difficulty = MIN_DIFFICULTY;
+    const reward = roundReward(TOTAL_SUPPLY_PER_WINDOW / 100);
+    while (!hash.startsWith('0'.repeat(difficulty))) {
+      hash = sha256('0genesis' + reward + difficulty + nonce);
       nonce++;
     }
     this.chain.push({
-      index: 0,
-      hash,
-      nonce: nonce - 1,
-      parentHash: '0'.repeat(64),
-      transactions: [],
-      coinbase: null,
-      coinbaseLock: null,
-      reward: this.reward,
-      difficulty: this.difficulty
+      index: 0, hash, nonce: nonce - 1,
+      parentHash: '0'.repeat(64), transactions: [],
+      coinbase: null, coinbaseLock: null,
+      reward, difficulty, timestamp: Date.now()
     });
   }
 
-  getLatest() {
-    return this.chain[this.chain.length - 1];
-  }
+  getLatest() { return this.chain[this.chain.length - 1]; }
 
   isSpentInMempool(key) {
-    for (const t of this.mempool) {
-      for (const i of t.inputs) {
+    for (const t of this.mempool)
+      for (const i of t.inputs)
         if (i.txHash + ':' + i.index === key) return true;
-      }
-    }
     return false;
   }
 
@@ -74,7 +99,6 @@ class Blockchain {
     if (!tx || typeof tx.hash !== 'string') return false;
     if (tx.hash !== txHash(tx)) return false;
     if (this.mempool.some(t => t.hash === tx.hash)) return false;
-
     let totalIn = 0, totalOut = 0;
     const seen = new Set();
     for (const i of tx.inputs) {
@@ -89,12 +113,11 @@ class Blockchain {
       totalIn += i.amount;
     }
     for (const o of tx.outputs) {
-      if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
+      if (typeof o.amount !== 'number' || o.amount <= 0) return false;
       if (typeof o.lock !== 'string' || o.lock.length !== 64) return false;
       totalOut += o.amount;
     }
-    if (totalIn !== totalOut) return false;
-
+    if (Math.abs(totalIn - totalOut) > 0.0001) return false;
     this.mempool.push(tx);
     return true;
   }
@@ -103,8 +126,8 @@ class Blockchain {
     const latest = this.getLatest();
     if (block.parentHash !== latest.hash) return false;
     if (block.index !== latest.index + 1) return false;
-    if (block.reward !== PROTOCOL_REWARD) return false;
-    if (block.difficulty !== PROTOCOL_DIFFICULTY) return false;
+    if (block.reward !== this.calculateReward()) return false;
+    if (block.difficulty !== this.nextDifficulty()) return false;
     if (blockHash(block) !== block.hash) return false;
     if (!block.hash.startsWith('0'.repeat(block.difficulty))) return false;
 
@@ -127,10 +150,10 @@ class Blockchain {
         totalIn += i.amount;
       }
       for (const o of tx.outputs) {
-        if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
+        if (typeof o.amount !== 'number' || o.amount <= 0) return false;
         totalOut += o.amount;
       }
-      if (totalIn !== totalOut) return false;
+      if (Math.abs(totalIn - totalOut) > 0.0001) return false;
     }
 
     this.chain.push(block);
@@ -141,12 +164,10 @@ class Blockchain {
       }));
     }
     const cbLock = (block.coinbaseLock && block.coinbaseLock.length === 64)
-      ? block.coinbaseLock
-      : sha256('cb:' + block.hash);
+      ? block.coinbaseLock : sha256('cb:' + block.hash);
     this.utxo.set('cb:' + block.hash + ':0', {
       address: block.coinbase, amount: block.reward, lock: cbLock
     });
-
     const applied = new Set((block.transactions || []).map(t => t.hash));
     this.mempool = this.mempool.filter(t => !applied.has(t.hash));
     return true;
@@ -156,19 +177,21 @@ class Blockchain {
     if (!Array.isArray(chain) || chain.length < 1) return false;
     const g = chain[0];
     if (g.index !== 0 || g.parentHash !== '0'.repeat(64)) return false;
-    if (g.reward !== PROTOCOL_REWARD) return false;
-    if (g.difficulty !== PROTOCOL_DIFFICULTY) return false;
     if (!g.hash.startsWith('0'.repeat(g.difficulty))) return false;
     const tmpUtxo = new Map();
+    const tmpWindow = [];
     for (let i = 1; i < chain.length; i++) {
       const b = chain[i];
       const prev = chain[i - 1];
       if (b.index !== prev.index + 1) return false;
       if (b.parentHash !== prev.hash) return false;
-      if (b.reward !== PROTOCOL_REWARD) return false;
-      if (b.difficulty !== PROTOCOL_DIFFICULTY) return false;
       if (blockHash(b) !== b.hash) return false;
       if (!b.hash.startsWith('0'.repeat(b.difficulty))) return false;
+      tmpWindow.push(b);
+      const recent = tmpWindow.slice(-REWARD_WINDOW);
+      const miners = new Set(recent.map(x => x.coinbase)).size;
+      const expectedReward = roundReward(Math.max(0.001, (TOTAL_SUPPLY_PER_WINDOW / REWARD_WINDOW) / Math.max(1, miners)));
+      if (b.reward !== expectedReward) return false;
       const used = new Set();
       for (const tx of b.transactions || []) {
         if (tx.hash !== txHash(tx)) return false;
@@ -183,10 +206,10 @@ class Blockchain {
           totalIn += inp.amount;
         }
         for (const o of tx.outputs) {
-          if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
+          if (typeof o.amount !== 'number' || o.amount <= 0) return false;
           totalOut += o.amount;
         }
-        if (totalIn !== totalOut) return false;
+        if (Math.abs(totalIn - totalOut) > 0.0001) return false;
       }
       for (const tx of b.transactions || []) {
         for (const inp of tx.inputs) tmpUtxo.delete(inp.txHash + ':' + inp.index);
@@ -195,8 +218,7 @@ class Blockchain {
         }));
       }
       const cbLock = (b.coinbaseLock && b.coinbaseLock.length === 64)
-        ? b.coinbaseLock
-        : sha256('cb:' + b.hash);
+        ? b.coinbaseLock : sha256('cb:' + b.hash);
       tmpUtxo.set('cb:' + b.hash + ':0', {
         address: b.coinbase, amount: b.reward, lock: cbLock
       });
@@ -224,8 +246,7 @@ class Blockchain {
         }));
       }
       const cbLock = (b.coinbaseLock && b.coinbaseLock.length === 64)
-        ? b.coinbaseLock
-        : sha256('cb:' + b.hash);
+        ? b.coinbaseLock : sha256('cb:' + b.hash);
       this.utxo.set('cb:' + b.hash + ':0', {
         address: b.coinbase, amount: b.reward, lock: cbLock
       });
@@ -241,8 +262,7 @@ class Blockchain {
       out.push({
         txHash: k.substring(0, sep),
         index: parseInt(k.substring(sep + 1)),
-        amount: v.amount,
-        lock: v.lock
+        amount: v.amount, lock: v.lock
       });
     }
     return out;
@@ -251,7 +271,7 @@ class Blockchain {
   balance(address) {
     let b = 0;
     for (const [, v] of this.utxo) if (v.address === address) b += v.amount;
-    return b;
+    return Math.round(b * 1000) / 1000;
   }
 }
 
@@ -260,7 +280,6 @@ const PEERS = process.argv.slice(3).filter(a => a.includes(':'));
 const PORT = parseInt(process.argv[2] || '3001');
 const sockets = new Set();
 const peers = new Map();
-const lockRegistry = new Map();
 
 if (fs.existsSync('./data.json')) {
   try {
@@ -269,24 +288,19 @@ if (fs.existsSync('./data.json')) {
       bc.chain = d.chain;
       bc.rebuildUtxo();
       console.log('Loaded ' + bc.chain.length + ' blocks');
-    } else {
-      console.log('Saved chain invalid, starting fresh');
     }
-  } catch (e) {
-    console.log('Load error: ' + e.message);
-  }
+  } catch (e) {}
 }
-
 if (fs.existsSync('./lockreg.json')) {
   try {
     const arr = JSON.parse(fs.readFileSync('./lockreg.json'));
-    if (Array.isArray(arr)) for (const [k, v] of arr) lockRegistry.set(k, v);
+    if (Array.isArray(arr)) for (const [k, v] of arr) bc.lockRegistry.set(k, v);
   } catch (e) {}
 }
 
 function save() {
   fs.writeFileSync('./data.json', JSON.stringify({ chain: bc.chain }));
-  fs.writeFileSync('./lockreg.json', JSON.stringify(Array.from(lockRegistry.entries())));
+  fs.writeFileSync('./lockreg.json', JSON.stringify(Array.from(bc.lockRegistry.entries())));
 }
 
 function send(sock, msg) {
@@ -302,10 +316,10 @@ function miningStartPayload() {
   const l = bc.getLatest();
   return {
     type: 'MINING_START',
-    lastIndex: l.index,
-    lastHash: l.hash,
-    reward: bc.reward,
-    difficulty: bc.difficulty
+    lastIndex: l.index, lastHash: l.hash,
+    reward: bc.calculateReward(),
+    difficulty: bc.nextDifficulty(),
+    timestamp: Date.now()
   };
 }
 
@@ -341,45 +355,70 @@ function handle(socket, msg) {
     case 'QUERY_BALANCE':
       send(socket, { type: 'BALANCE', balance: bc.balance(msg.address) });
       break;
-    case 'REGISTER_LOCK':
-      if (typeof msg.lock !== 'string' || msg.lock.length !== 64) {
-        send(socket, { type: 'ERR', reason: 'bad lock' });
-        break;
+    case 'COMMIT_LOCK':
+      if (typeof msg.commitment !== 'string' || msg.commitment.length !== 64) {
+        send(socket, { type: 'ERR', reason: 'bad commitment' }); break;
       }
       if (typeof msg.address !== 'string' || !msg.address) {
-        send(socket, { type: 'ERR', reason: 'bad address' });
-        break;
+        send(socket, { type: 'ERR', reason: 'bad address' }); break;
       }
-      lockRegistry.set(msg.address, msg.lock);
+      if (bc.lockCommits.has(msg.address) && bc.lockCommits.get(msg.address).commitment !== msg.commitment) {
+        send(socket, { type: 'ERR', reason: 'already committed' }); break;
+      }
+      bc.lockCommits.set(msg.address, { commitment: msg.commitment, blockHeight: bc.getLatest().index + 1 });
+      send(socket, { type: 'COMMIT_OK', address: msg.address });
+      break;
+    case 'REVEAL_LOCK':
+      if (typeof msg.address !== 'string' || !msg.address) {
+        send(socket, { type: 'ERR', reason: 'bad address' }); break;
+      }
+      if (typeof msg.secret !== 'string' || msg.secret.length < 32) {
+        send(socket, { type: 'ERR', reason: 'bad secret' }); break;
+      }
+      if (typeof msg.salt !== 'string' || msg.salt.length < 16) {
+        send(socket, { type: 'ERR', reason: 'bad salt' }); break;
+      }
+      const commit = bc.lockCommits.get(msg.address);
+      if (!commit) { send(socket, { type: 'ERR', reason: 'no commit' }); break; }
+      if (bc.getLatest().index + 1 <= commit.blockHeight) {
+        send(socket, { type: 'ERR', reason: 'too early' }); break;
+      }
+      const expected = sha256(msg.secret + ':' + msg.address + ':' + msg.salt);
+      if (expected !== commit.commitment) {
+        send(socket, { type: 'ERR', reason: 'bad reveal' }); break;
+      }
+      const newLock = sha256(msg.secret);
+      bc.lockRegistry.set(msg.address, newLock);
+      bc.lockCommits.delete(msg.address);
       save();
-      broadcast({ type: 'LOCK_REG', address: msg.address, lock: msg.lock }, socket);
-      send(socket, { type: 'LOCK_OK', lock: msg.lock });
+      broadcast({ type: 'LOCK_REG', address: msg.address, lock: newLock }, socket);
+      send(socket, { type: 'LOCK_OK', lock: newLock });
       break;
     case 'LOCK_REG':
       if (typeof msg.address === 'string' && typeof msg.lock === 'string' && msg.lock.length === 64) {
-        if (lockRegistry.get(msg.address) !== msg.lock) {
-          lockRegistry.set(msg.address, msg.lock);
+        if (bc.lockRegistry.get(msg.address) !== msg.lock) {
+          bc.lockRegistry.set(msg.address, msg.lock);
           save();
           broadcast({ type: 'LOCK_REG', address: msg.address, lock: msg.lock }, socket);
         }
       }
       break;
     case 'QUERY_LOCK': {
-      const l = lockRegistry.get(msg.address);
+      const l = bc.lockRegistry.get(msg.address);
       if (!l) { send(socket, { type: 'ERR', reason: 'no lock' }); break; }
       send(socket, { type: 'LOCK', lock: l });
       break;
     }
     case 'QUERY_LOCKS':
-      send(socket, { type: 'LOCKS', locks: Array.from(lockRegistry.entries()) });
+      send(socket, { type: 'LOCKS', locks: Array.from(bc.lockRegistry.entries()) });
       break;
     case 'LOCKS':
       if (Array.isArray(msg.locks)) {
         let changed = false;
         for (const [addr, lock] of msg.locks) {
           if (typeof addr === 'string' && typeof lock === 'string' && lock.length === 64) {
-            if (lockRegistry.get(addr) !== lock) {
-              lockRegistry.set(addr, lock);
+            if (bc.lockRegistry.get(addr) !== lock) {
+              bc.lockRegistry.set(addr, lock);
               changed = true;
             }
           }
@@ -424,7 +463,7 @@ function handle(socket, msg) {
 }
 
 function connectPeer(addr) {
-  if (!addr || peers.has(addr) || peers.size >= MAX_PEERS) return;
+  if (!addr || peers.has(addr) || peers.size >= MAX_OUTBOUND) return;
   const idx = addr.lastIndexOf(':');
   if (idx < 1) return;
   const host = addr.substring(0, idx);
