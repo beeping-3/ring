@@ -131,6 +131,8 @@ function handle(socket, msg) {
   if (msg.type === 'QUERY_CHAIN') {
     send(socket, { type: 'CHAIN', chain: bc.chain });
     send(socket, { type: 'MEMPOOL', txs: bc.mempool });
+    // ГЛАВНОЕ: отправляем запрос на майнинг!
+    send(socket, { type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
   } else if (msg.type === 'CHAIN') {
     if (bc.replaceChain(msg.chain)) {
       save();
@@ -155,6 +157,7 @@ function handle(socket, msg) {
     if (bc.applyBlock(msg.block)) {
       save();
       broadcast({ type: 'BLOCK', block: msg.block });
+      broadcast({ type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
       send(socket, { type: 'OK' });
     }
   }
