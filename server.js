@@ -22,11 +22,12 @@ function txHash(tx) {
 }
 
 function blockHash(b) {
+  const rewardStr = Number(b.reward).toFixed(3);
   return sha256(
     b.index + b.parentHash +
     JSON.stringify(b.transactions || []) +
     b.coinbase + (b.coinbaseLock || '') +
-    b.reward + b.difficulty + (b.timestamp || 0) + b.nonce
+    rewardStr + b.difficulty + (b.timestamp || 0) + b.nonce
   );
 }
 
@@ -60,7 +61,8 @@ class Blockchain {
     const latest = this.chain[this.chain.length - 1];
     const window = this.chain.slice(-DIFFICULTY_WINDOW);
     if (window.length < 2) return latest.difficulty;
-    const times = window.map(b => b.timestamp || Date.now()).sort((a, b) => a - b);
+    const times = window.map(b => b.timestamp || 0).filter(t => t > 0).sort((a, b) => a - b);
+    if (times.length < 2) return latest.difficulty;
     const totalTime = times[times.length - 1] - times[0];
     const avgTime = totalTime / (times.length - 1);
     let diff = latest.difficulty;
@@ -75,7 +77,7 @@ class Blockchain {
     const difficulty = MIN_DIFFICULTY;
     const reward = roundReward(TOTAL_SUPPLY_PER_WINDOW / 100);
     while (!hash.startsWith('0'.repeat(difficulty))) {
-      hash = sha256('0genesis' + reward + difficulty + nonce);
+      hash = sha256('0genesis' + Number(reward).toFixed(3) + difficulty + nonce);
       nonce++;
     }
     this.chain.push({
