@@ -1,0 +1,10 @@
+{
+  "name": "ring-node",
+  "version": "1.0.0",
+  "description": "RING Node",
+  "main": "node.js",
+  "scripts": {
+    "start": "node node.js 3001"
+  },
+  "dependencies": {}
+}
