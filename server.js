@@ -365,7 +365,7 @@ function handle(socket, msg) {
       if (bc.lockCommits.has(msg.address) && bc.lockCommits.get(msg.address).commitment !== msg.commitment) {
         send(socket, { type: 'ERR', reason: 'already committed' }); break;
       }
-      bc.lockCommits.set(msg.address, { commitment: msg.commitment, blockHeight: bc.getLatest().index + 1 });
+      bc.lockCommits.set(msg.address, { commitment: msg.commitment });
       send(socket, { type: 'COMMIT_OK', address: msg.address });
       break;
     case 'REVEAL_LOCK':
@@ -380,9 +380,6 @@ function handle(socket, msg) {
       }
       const commit = bc.lockCommits.get(msg.address);
       if (!commit) { send(socket, { type: 'ERR', reason: 'no commit' }); break; }
-      if (bc.getLatest().index + 1 <= commit.blockHeight) {
-        send(socket, { type: 'ERR', reason: 'too early' }); break;
-      }
       const expected = sha256(msg.secret + ':' + msg.address + ':' + msg.salt);
       if (expected !== commit.commitment) {
         send(socket, { type: 'ERR', reason: 'bad reveal' }); break;
