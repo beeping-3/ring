@@ -446,7 +446,7 @@ function connectPeer(addr) {
 
 const server = net.createServer(socket => setupSocket(socket));
 server.listen(PORT, '0.0.0.0', () => {
-  console.log('Node listening on ' + PORT + ' | reward=' + bc.reward + ' difficulty=' + bc.difficulty);
+  console.log('Node listening on ' + PORT);
 });
 
 setInterval(() => {
