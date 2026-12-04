@@ -2,14 +2,6 @@ const net = require('net');
 const fs = require('fs');
 const crypto = require('crypto');
 
-const DIFFICULTY = 4;
-const REWARD = 30;
-const MAX_PEERS = 8;
-const DATA_FILE = './data.json';
-const LOCK_FILE = './lockreg.json';
-const PEER_TIMEOUT = 10000;
-const MAX_MSG = 1024 * 1024;
-
 function sha256(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
@@ -19,11 +11,7 @@ function txHash(tx) {
 }
 
 function blockHash(b) {
-  return sha256(b.index + b.parentHash + JSON.stringify(b.transactions) + b.coinbase + b.nonce);
-}
-
-function utxoKey(txHash, index) {
-  return txHash + ':' + index;
+  return sha256(b.index + b.parentHash + JSON.stringify(b.transactions || []) + b.coinbase + b.nonce);
 }
 
 class Blockchain {
@@ -31,25 +19,25 @@ class Blockchain {
     this.chain = [];
     this.mempool = [];
     this.utxo = new Map();
-    this.usedLocks = new Set();
+    this.reward = 30;
+    this.difficulty = 3;
     this.createGenesis();
   }
 
   createGenesis() {
     let nonce = 0;
     let hash = '';
-    const parent = '0'.repeat(64);
-    while (!hash.startsWith('0'.repeat(DIFFICULTY))) {
-      hash = sha256('0' + parent + nonce);
+    while (!hash.startsWith('0'.repeat(this.difficulty))) {
+      hash = sha256('0genesis' + nonce);
       nonce++;
     }
     this.chain.push({
       index: 0,
-      parentHash: parent,
-      transactions: [],
-      coinbase: null,
+      hash,
       nonce: nonce - 1,
-      hash
+      parentHash: '0'.repeat(64),
+      transactions: [],
+      coinbase: null
     });
   }
 
@@ -57,38 +45,40 @@ class Blockchain {
     return this.chain[this.chain.length - 1];
   }
 
+  isSpentInMempool(key) {
+    for (const t of this.mempool) {
+      for (const i of t.inputs) {
+        if (i.txHash + ':' + i.index === key) return true;
+      }
+    }
+    return false;
+  }
+
   addTx(tx) {
-    if (!tx || !Array.isArray(tx.inputs) || !Array.isArray(tx.outputs)) return false;
-    if (tx.inputs.length === 0 || tx.outputs.length === 0) return false;
+    if (!tx || typeof tx.hash !== 'string') return false;
     if (tx.hash !== txHash(tx)) return false;
     if (this.mempool.some(t => t.hash === tx.hash)) return false;
 
-    let totalIn = 0;
-    const seenLocks = new Set();
+    let totalIn = 0, totalOut = 0;
+    const seen = new Set();
     for (const i of tx.inputs) {
-      if (!Number.isInteger(i.index) || i.index < 0) return false;
-      if (typeof i.secret !== 'string' || i.secret.length < 32) return false;
-      const k = utxoKey(i.txHash, i.index);
+      const k = i.txHash + ':' + i.index;
       if (!this.utxo.has(k)) return false;
+      if (this.isSpentInMempool(k)) return false;
+      if (seen.has(k)) return false;
+      seen.add(k);
       const u = this.utxo.get(k);
       if (u.amount !== i.amount) return false;
-      if (this.usedLocks.has(u.lock)) return false;
-      if (seenLocks.has(u.lock)) return false;
-      seenLocks.add(u.lock);
       if (sha256(i.secret) !== u.lock) return false;
       totalIn += i.amount;
     }
-
-    let totalOut = 0;
     for (const o of tx.outputs) {
       if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
-      if (typeof o.address !== 'string' || !o.address) return false;
       if (typeof o.lock !== 'string' || o.lock.length !== 64) return false;
       totalOut += o.amount;
     }
     if (totalIn !== totalOut) return false;
 
-    seenLocks.forEach(l => this.usedLocks.add(l));
     this.mempool.push(tx);
     return true;
   }
@@ -97,60 +87,47 @@ class Blockchain {
     const latest = this.getLatest();
     if (block.parentHash !== latest.hash) return false;
     if (block.index !== latest.index + 1) return false;
-    if (typeof block.nonce !== 'number') return false;
-    if (typeof block.coinbase !== 'string' || !block.coinbase) return false;
-    if (!Array.isArray(block.transactions)) return false;
+    if (blockHash(block) !== block.hash) return false;
+    if (!block.hash.startsWith('0'.repeat(this.difficulty))) return false;
 
-    const h = blockHash(block);
-    if (h !== block.hash) return false;
-    if (!h.startsWith('0'.repeat(DIFFICULTY))) return false;
-
+    const usedInBlock = new Set();
     const txHashes = new Set();
-    const usedInputs = new Set();
-    const localLocks = new Set();
-    for (const tx of block.transactions) {
+    for (const tx of block.transactions || []) {
       if (tx.hash !== txHash(tx)) return false;
       if (txHashes.has(tx.hash)) return false;
       txHashes.add(tx.hash);
       let totalIn = 0, totalOut = 0;
       for (const i of tx.inputs) {
-        const k = utxoKey(i.txHash, i.index);
+        const k = i.txHash + ':' + i.index;
         if (!this.utxo.has(k)) return false;
-        if (usedInputs.has(k)) return false;
-        usedInputs.add(k);
+        if (usedInBlock.has(k)) return false;
+        if (this.isSpentInMempool(k) && !this.mempool.some(t => t.hash === tx.hash)) return false;
+        usedInBlock.add(k);
         const u = this.utxo.get(k);
         if (u.amount !== i.amount) return false;
-        if (this.usedLocks.has(u.lock) || localLocks.has(u.lock)) return false;
-        localLocks.add(u.lock);
         if (sha256(i.secret) !== u.lock) return false;
         totalIn += i.amount;
       }
       for (const o of tx.outputs) {
         if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
-        if (typeof o.lock !== 'string' || o.lock.length !== 64) return false;
         totalOut += o.amount;
       }
       if (totalIn !== totalOut) return false;
     }
 
     this.chain.push(block);
-    for (const tx of block.transactions) {
-      for (const i of tx.inputs) {
-        const k = utxoKey(i.txHash, i.index);
-        const u = this.utxo.get(k);
-        this.usedLocks.add(u.lock);
-        this.utxo.delete(k);
-      }
-      tx.outputs.forEach((o, idx) => this.utxo.set(utxoKey(tx.hash, idx), {
+    for (const tx of block.transactions || []) {
+      for (const i of tx.inputs) this.utxo.delete(i.txHash + ':' + i.index);
+      tx.outputs.forEach((o, idx) => this.utxo.set(tx.hash + ':' + idx, {
         address: o.address, amount: o.amount, lock: o.lock
       }));
     }
     const cbLock = sha256('cb:' + block.hash);
-    this.utxo.set(utxoKey('cb:' + block.hash, 0), {
-      address: block.coinbase, amount: REWARD, lock: cbLock
+    this.utxo.set('cb:' + block.hash + ':0', {
+      address: block.coinbase, amount: this.reward, lock: cbLock
     });
 
-    const applied = new Set(block.transactions.map(t => t.hash));
+    const applied = new Set((block.transactions || []).map(t => t.hash));
     this.mempool = this.mempool.filter(t => !applied.has(t.hash));
     return true;
   }
@@ -159,27 +136,25 @@ class Blockchain {
     if (!Array.isArray(chain) || chain.length < 1) return false;
     const g = chain[0];
     if (g.index !== 0 || g.parentHash !== '0'.repeat(64)) return false;
-    if (!g.hash.startsWith('0'.repeat(DIFFICULTY))) return false;
+    if (!g.hash.startsWith('0'.repeat(this.difficulty))) return false;
     const tmpUtxo = new Map();
-    const usedLocks = new Set();
     for (let i = 1; i < chain.length; i++) {
       const b = chain[i];
       const prev = chain[i - 1];
       if (b.index !== prev.index + 1) return false;
       if (b.parentHash !== prev.hash) return false;
       if (blockHash(b) !== b.hash) return false;
-      if (!b.hash.startsWith('0'.repeat(DIFFICULTY))) return false;
+      if (!b.hash.startsWith('0'.repeat(this.difficulty))) return false;
       const used = new Set();
-      for (const tx of b.transactions) {
+      for (const tx of b.transactions || []) {
         if (tx.hash !== txHash(tx)) return false;
         let totalIn = 0, totalOut = 0;
         for (const inp of tx.inputs) {
-          const k = utxoKey(inp.txHash, inp.index);
+          const k = inp.txHash + ':' + inp.index;
           if (!tmpUtxo.has(k) || used.has(k)) return false;
           used.add(k);
           const u = tmpUtxo.get(k);
           if (u.amount !== inp.amount) return false;
-          if (usedLocks.has(u.lock)) return false;
           if (sha256(inp.secret) !== u.lock) return false;
           totalIn += inp.amount;
         }
@@ -189,19 +164,14 @@ class Blockchain {
         }
         if (totalIn !== totalOut) return false;
       }
-      for (const tx of b.transactions) {
-        for (const inp of tx.inputs) {
-          const k = utxoKey(inp.txHash, inp.index);
-          const u = tmpUtxo.get(k);
-          usedLocks.add(u.lock);
-          tmpUtxo.delete(k);
-        }
-        tx.outputs.forEach((o, idx) => tmpUtxo.set(utxoKey(tx.hash, idx), {
+      for (const tx of b.transactions || []) {
+        for (const inp of tx.inputs) tmpUtxo.delete(inp.txHash + ':' + inp.index);
+        tx.outputs.forEach((o, idx) => tmpUtxo.set(tx.hash + ':' + idx, {
           address: o.address, amount: o.amount, lock: o.lock
         }));
       }
-      tmpUtxo.set(utxoKey('cb:' + b.hash, 0), {
-        address: b.coinbase, amount: REWARD, lock: sha256('cb:' + b.hash)
+      tmpUtxo.set('cb:' + b.hash + ':0', {
+        address: b.coinbase, amount: this.reward, lock: sha256('cb:' + b.hash)
       });
     }
     return true;
@@ -211,29 +181,23 @@ class Blockchain {
     if (!Array.isArray(newChain) || newChain.length <= this.chain.length) return false;
     if (!this.validateChain(newChain)) return false;
     this.chain = newChain;
-    this.rebuildUtxo();
     this.mempool = [];
+    this.rebuildUtxo();
     return true;
   }
 
   rebuildUtxo() {
     this.utxo = new Map();
-    this.usedLocks = new Set();
     for (let i = 1; i < this.chain.length; i++) {
       const b = this.chain[i];
-      for (const tx of b.transactions) {
-        for (const inp of tx.inputs) {
-          const k = utxoKey(inp.txHash, inp.index);
-          const u = this.utxo.get(k);
-          if (u) this.usedLocks.add(u.lock);
-          this.utxo.delete(k);
-        }
-        tx.outputs.forEach((o, idx) => this.utxo.set(utxoKey(tx.hash, idx), {
+      for (const tx of b.transactions || []) {
+        for (const input of tx.inputs) this.utxo.delete(input.txHash + ':' + input.index);
+        tx.outputs.forEach((o, idx) => this.utxo.set(tx.hash + ':' + idx, {
           address: o.address, amount: o.amount, lock: o.lock
         }));
       }
-      this.utxo.set(utxoKey('cb:' + b.hash, 0), {
-        address: b.coinbase, amount: REWARD, lock: sha256('cb:' + b.hash)
+      this.utxo.set('cb:' + b.hash + ':0', {
+        address: b.coinbase, amount: this.reward, lock: sha256('cb:' + b.hash)
       });
     }
   }
@@ -242,7 +206,6 @@ class Blockchain {
     const out = [];
     for (const [k, v] of this.utxo) {
       if (v.address !== address) continue;
-      if (this.usedLocks.has(v.lock)) continue;
       const sep = k.lastIndexOf(':');
       out.push({
         txHash: k.substring(0, sep),
@@ -256,30 +219,22 @@ class Blockchain {
 
   balance(address) {
     let b = 0;
-    for (const [, v] of this.utxo) {
-      if (v.address === address && !this.usedLocks.has(v.lock)) b += v.amount;
-    }
+    for (const [, v] of this.utxo) if (v.address === address) b += v.amount;
     return b;
   }
 }
 
 const bc = new Blockchain();
-const PORT = parseInt(process.argv[2] || '3001');
 const PEERS = process.argv.slice(3).filter(a => a.includes(':'));
+const PORT = parseInt(process.argv[2] || '3001');
+const MAX_PEERS = 8;
 const sockets = new Set();
 const peers = new Map();
 const lockRegistry = new Map();
 
-if (fs.existsSync(LOCK_FILE)) {
+if (fs.existsSync('./data.json')) {
   try {
-    const arr = JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8'));
-    if (Array.isArray(arr)) for (const [k, v] of arr) lockRegistry.set(k, v);
-  } catch (e) {}
-}
-
-if (fs.existsSync(DATA_FILE)) {
-  try {
-    const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    const d = JSON.parse(fs.readFileSync('./data.json'));
     if (Array.isArray(d.chain) && d.chain.length > 0 && bc.validateChain(d.chain)) {
       bc.chain = d.chain;
       bc.rebuildUtxo();
@@ -292,16 +247,16 @@ if (fs.existsSync(DATA_FILE)) {
   }
 }
 
-function saveChain() {
-  const tmp = DATA_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify({ chain: bc.chain }));
-  fs.renameSync(tmp, DATA_FILE);
+if (fs.existsSync('./lockreg.json')) {
+  try {
+    const arr = JSON.parse(fs.readFileSync('./lockreg.json'));
+    if (Array.isArray(arr)) for (const [k, v] of arr) lockRegistry.set(k, v);
+  } catch (e) {}
 }
 
-function saveLocks() {
-  const tmp = LOCK_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(Array.from(lockRegistry.entries())));
-  fs.renameSync(tmp, LOCK_FILE);
+function save() {
+  fs.writeFileSync('./data.json', JSON.stringify({ chain: bc.chain }));
+  fs.writeFileSync('./lockreg.json', JSON.stringify(Array.from(lockRegistry.entries())));
 }
 
 function send(sock, msg) {
@@ -309,13 +264,8 @@ function send(sock, msg) {
   try { sock.write(JSON.stringify(msg) + '\n'); } catch (e) {}
 }
 
-function broadcast(msg, except) {
-  for (const s of sockets) if (s !== except && !s.destroyed) send(s, msg);
-}
-
-function miningStartPayload() {
-  const l = bc.getLatest();
-  return { type: 'MINING_START', lastIndex: l.index, lastHash: l.hash };
+function broadcast(msg) {
+  for (const s of sockets) if (!s.destroyed) send(s, msg);
 }
 
 function setupSocket(socket) {
@@ -324,7 +274,7 @@ function setupSocket(socket) {
   let buf = '';
   socket.on('data', data => {
     buf += data.toString();
-    if (buf.length > MAX_MSG) { socket.destroy(); return; }
+    if (buf.length > 1024 * 1024) { socket.destroy(); return; }
     const lines = buf.split('\n');
     buf = lines.pop();
     for (const line of lines) {
@@ -342,7 +292,7 @@ function handle(socket, msg) {
     case 'QUERY_CHAIN':
       send(socket, { type: 'CHAIN', chain: bc.chain });
       send(socket, { type: 'MEMPOOL', txs: bc.mempool });
-      send(socket, miningStartPayload());
+      send(socket, { type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
       break;
     case 'QUERY_UTXO':
       send(socket, { type: 'UTXO', utxos: bc.listUtxo(msg.address) });
@@ -360,7 +310,7 @@ function handle(socket, msg) {
         break;
       }
       lockRegistry.set(msg.address, msg.lock);
-      saveLocks();
+      save();
       send(socket, { type: 'LOCK_OK', lock: msg.lock });
       break;
     case 'QUERY_LOCK': {
@@ -371,9 +321,9 @@ function handle(socket, msg) {
     }
     case 'CHAIN':
       if (bc.replaceChain(msg.chain)) {
-        saveChain();
-        broadcast({ type: 'CHAIN', chain: bc.chain }, socket);
-        broadcast(miningStartPayload());
+        save();
+        broadcast({ type: 'CHAIN', chain: bc.chain });
+        broadcast({ type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
       }
       break;
     case 'QUERY_PEERS':
@@ -384,26 +334,24 @@ function handle(socket, msg) {
       break;
     case 'TX':
       if (bc.addTx(msg.tx)) {
-        broadcast({ type: 'TX', tx: msg.tx }, socket);
+        broadcast({ type: 'TX', tx: msg.tx });
         send(socket, { type: 'OK' });
       } else {
         send(socket, { type: 'ERR', reason: 'invalid tx' });
       }
       break;
-    case 'BLOCK': {
-      const ok = bc.applyBlock(msg.block);
-      if (ok) {
-        saveChain();
-        broadcast({ type: 'BLOCK', block: msg.block }, socket);
-        broadcast(miningStartPayload());
+    case 'BLOCK':
+      if (bc.applyBlock(msg.block)) {
+        save();
+        broadcast({ type: 'BLOCK', block: msg.block });
+        broadcast({ type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
         send(socket, { type: 'OK' });
       } else {
         send(socket, { type: 'ERR', reason: 'invalid block' });
         send(socket, { type: 'CHAIN', chain: bc.chain });
-        send(socket, miningStartPayload());
+        send(socket, { type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
       }
       break;
-    }
   }
 }
 
@@ -420,12 +368,15 @@ function connectPeer(addr) {
     send(socket, { type: 'QUERY_PEERS' });
     send(socket, { type: 'QUERY_CHAIN' });
   });
-  socket.setTimeout(PEER_TIMEOUT);
+  socket.setTimeout(10000);
   socket.on('error', () => peers.delete(addr));
   socket.on('timeout', () => { socket.destroy(); peers.delete(addr); });
   socket.on('close', () => peers.delete(addr));
 }
 
 const server = net.createServer(socket => setupSocket(socket));
-server.listen(PORT, '0.0.0.0', () => console.log('Node listening on ' + PORT));
+server.listen(PORT, '0.0.0.0', () => {
+  console.log('Node listening on ' + PORT);
+});
+
 PEERS.forEach(addr => connectPeer(addr));
