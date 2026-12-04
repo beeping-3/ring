@@ -22,7 +22,7 @@ class Blockchain {
       hash = sha256(`0genesis${nonce}`);
       nonce++;
     }
-    this.chain.push({ index: 0, hash, nonce: nonce - 1, parentHash: '0'.repeat(64), txs: [] });
+    this.chain.push({ index: 0, hash, nonce: nonce - 1, parentHash: '0'.repeat(64), transactions: [] });
   }
 
   getLatest() {
@@ -131,6 +131,7 @@ function handle(socket, msg) {
   if (msg.type === 'QUERY_CHAIN') {
     send(socket, { type: 'CHAIN', chain: bc.chain });
     send(socket, { type: 'MEMPOOL', txs: bc.mempool });
+    send(socket, { type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
   } else if (msg.type === 'QUERY_BALANCE') {
     let bal = 0;
     for (const [k, v] of bc.utxo) {
