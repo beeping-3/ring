@@ -50,12 +50,12 @@ class Blockchain {
     if (!block.hash.startsWith('0'.repeat(block.difficulty || 3))) return false;
 
     this.chain.push(block);
-    for (const tx of block.txs || []) {
+    for (const tx of block.transactions || []) {
       for (const i of tx.inputs) this.utxo.delete(`${i.txHash}:${i.index}`);
       tx.outputs.forEach((o, idx) => this.utxo.set(`${tx.hash}:${idx}`, o));
     }
     this.utxo.set(`cb:${block.hash}:0`, { address: block.coinbase, amount: this.reward });
-    this.mempool = this.mempool.filter(t => !(block.txs || []).some(x => x.hash === t.hash));
+    this.mempool = this.mempool.filter(t => !(block.transactions || []).some(x => x.hash === t.hash));
     return true;
   }
 
@@ -70,7 +70,7 @@ class Blockchain {
     this.utxo = new Map();
     for (let i = 1; i < this.chain.length; i++) {
       const b = this.chain[i];
-      for (const tx of b.txs || []) {
+      for (const tx of b.transactions || []) {
         for (const input of tx.inputs) this.utxo.delete(`${input.txHash}:${input.index}`);
         tx.outputs.forEach((o, idx) => this.utxo.set(`${tx.hash}:${idx}`, o));
       }
@@ -131,8 +131,12 @@ function handle(socket, msg) {
   if (msg.type === 'QUERY_CHAIN') {
     send(socket, { type: 'CHAIN', chain: bc.chain });
     send(socket, { type: 'MEMPOOL', txs: bc.mempool });
-    // ГЛАВНОЕ: отправляем запрос на майнинг!
-    send(socket, { type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
+  } else if (msg.type === 'QUERY_BALANCE') {
+    let bal = 0;
+    for (const [k, v] of bc.utxo) {
+      if (v.address === msg.address) bal += v.amount;
+    }
+    send(socket, { type: 'BALANCE', balance: bal });
   } else if (msg.type === 'CHAIN') {
     if (bc.replaceChain(msg.chain)) {
       save();
