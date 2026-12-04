@@ -122,7 +122,7 @@ class Blockchain {
         address: o.address, amount: o.amount, lock: o.lock
       }));
     }
-    const cbLock = sha256('cb:' + block.hash);
+    const cbLock = lockRegistry.get(block.coinbase) || sha256('cb:' + block.hash);
     this.utxo.set('cb:' + block.hash + ':0', {
       address: block.coinbase, amount: this.reward, lock: cbLock
     });
@@ -171,7 +171,8 @@ class Blockchain {
         }));
       }
       tmpUtxo.set('cb:' + b.hash + ':0', {
-        address: b.coinbase, amount: this.reward, lock: sha256('cb:' + b.hash)
+        address: b.coinbase, amount: this.reward,
+        lock: lockRegistry.get(b.coinbase) || sha256('cb:' + b.hash)
       });
     }
     return true;
@@ -197,7 +198,8 @@ class Blockchain {
         }));
       }
       this.utxo.set('cb:' + b.hash + ':0', {
-        address: b.coinbase, amount: this.reward, lock: sha256('cb:' + b.hash)
+        address: b.coinbase, amount: this.reward,
+        lock: lockRegistry.get(b.coinbase) || sha256('cb:' + b.hash)
       });
     }
   }
