@@ -2,6 +2,13 @@ const net = require('net');
 const fs = require('fs');
 const crypto = require('crypto');
 
+const PROTOCOL_REWARD = 30;
+const PROTOCOL_DIFFICULTY = 4;
+const MAX_PEERS = 8;
+const MAX_MSG = 1024 * 1024;
+const PEER_TIMEOUT = 10000;
+const PEER_DISCOVERY_INTERVAL = 30000;
+
 function sha256(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
@@ -11,7 +18,12 @@ function txHash(tx) {
 }
 
 function blockHash(b) {
-  return sha256(b.index + b.parentHash + JSON.stringify(b.transactions || []) + b.coinbase + (b.coinbaseLock || '') + b.nonce);
+  return sha256(
+    b.index + b.parentHash +
+    JSON.stringify(b.transactions || []) +
+    b.coinbase + (b.coinbaseLock || '') +
+    b.reward + b.difficulty + b.nonce
+  );
 }
 
 class Blockchain {
@@ -19,16 +31,17 @@ class Blockchain {
     this.chain = [];
     this.mempool = [];
     this.utxo = new Map();
-    this.reward = 30;
-    this.difficulty = 3;
+    this.reward = PROTOCOL_REWARD;
+    this.difficulty = PROTOCOL_DIFFICULTY;
     this.createGenesis();
   }
 
   createGenesis() {
     let nonce = 0;
     let hash = '';
-    while (!hash.startsWith('0'.repeat(this.difficulty))) {
-      hash = sha256('0genesis' + nonce);
+    const prefix = '0'.repeat(this.difficulty);
+    while (!hash.startsWith(prefix)) {
+      hash = sha256('0genesis' + this.reward + this.difficulty + nonce);
       nonce++;
     }
     this.chain.push({
@@ -38,7 +51,9 @@ class Blockchain {
       parentHash: '0'.repeat(64),
       transactions: [],
       coinbase: null,
-      coinbaseLock: null
+      coinbaseLock: null,
+      reward: this.reward,
+      difficulty: this.difficulty
     });
   }
 
@@ -88,8 +103,10 @@ class Blockchain {
     const latest = this.getLatest();
     if (block.parentHash !== latest.hash) return false;
     if (block.index !== latest.index + 1) return false;
+    if (block.reward !== PROTOCOL_REWARD) return false;
+    if (block.difficulty !== PROTOCOL_DIFFICULTY) return false;
     if (blockHash(block) !== block.hash) return false;
-    if (!block.hash.startsWith('0'.repeat(this.difficulty))) return false;
+    if (!block.hash.startsWith('0'.repeat(block.difficulty))) return false;
 
     const usedInBlock = new Set();
     const txHashes = new Set();
@@ -127,7 +144,7 @@ class Blockchain {
       ? block.coinbaseLock
       : sha256('cb:' + block.hash);
     this.utxo.set('cb:' + block.hash + ':0', {
-      address: block.coinbase, amount: this.reward, lock: cbLock
+      address: block.coinbase, amount: block.reward, lock: cbLock
     });
 
     const applied = new Set((block.transactions || []).map(t => t.hash));
@@ -139,15 +156,19 @@ class Blockchain {
     if (!Array.isArray(chain) || chain.length < 1) return false;
     const g = chain[0];
     if (g.index !== 0 || g.parentHash !== '0'.repeat(64)) return false;
-    if (!g.hash.startsWith('0'.repeat(this.difficulty))) return false;
+    if (g.reward !== PROTOCOL_REWARD) return false;
+    if (g.difficulty !== PROTOCOL_DIFFICULTY) return false;
+    if (!g.hash.startsWith('0'.repeat(g.difficulty))) return false;
     const tmpUtxo = new Map();
     for (let i = 1; i < chain.length; i++) {
       const b = chain[i];
       const prev = chain[i - 1];
       if (b.index !== prev.index + 1) return false;
       if (b.parentHash !== prev.hash) return false;
+      if (b.reward !== PROTOCOL_REWARD) return false;
+      if (b.difficulty !== PROTOCOL_DIFFICULTY) return false;
       if (blockHash(b) !== b.hash) return false;
-      if (!b.hash.startsWith('0'.repeat(this.difficulty))) return false;
+      if (!b.hash.startsWith('0'.repeat(b.difficulty))) return false;
       const used = new Set();
       for (const tx of b.transactions || []) {
         if (tx.hash !== txHash(tx)) return false;
@@ -177,7 +198,7 @@ class Blockchain {
         ? b.coinbaseLock
         : sha256('cb:' + b.hash);
       tmpUtxo.set('cb:' + b.hash + ':0', {
-        address: b.coinbase, amount: this.reward, lock: cbLock
+        address: b.coinbase, amount: b.reward, lock: cbLock
       });
     }
     return true;
@@ -206,7 +227,7 @@ class Blockchain {
         ? b.coinbaseLock
         : sha256('cb:' + b.hash);
       this.utxo.set('cb:' + b.hash + ':0', {
-        address: b.coinbase, amount: this.reward, lock: cbLock
+        address: b.coinbase, amount: b.reward, lock: cbLock
       });
     }
   }
@@ -215,6 +236,7 @@ class Blockchain {
     const out = [];
     for (const [k, v] of this.utxo) {
       if (v.address !== address) continue;
+      if (this.isSpentInMempool(k)) continue;
       const sep = k.lastIndexOf(':');
       out.push({
         txHash: k.substring(0, sep),
@@ -236,7 +258,6 @@ class Blockchain {
 const bc = new Blockchain();
 const PEERS = process.argv.slice(3).filter(a => a.includes(':'));
 const PORT = parseInt(process.argv[2] || '3001');
-const MAX_PEERS = 8;
 const sockets = new Set();
 const peers = new Map();
 const lockRegistry = new Map();
@@ -273,8 +294,19 @@ function send(sock, msg) {
   try { sock.write(JSON.stringify(msg) + '\n'); } catch (e) {}
 }
 
-function broadcast(msg) {
-  for (const s of sockets) if (!s.destroyed) send(s, msg);
+function broadcast(msg, except) {
+  for (const s of sockets) if (s !== except && !s.destroyed) send(s, msg);
+}
+
+function miningStartPayload() {
+  const l = bc.getLatest();
+  return {
+    type: 'MINING_START',
+    lastIndex: l.index,
+    lastHash: l.hash,
+    reward: bc.reward,
+    difficulty: bc.difficulty
+  };
 }
 
 function setupSocket(socket) {
@@ -283,7 +315,7 @@ function setupSocket(socket) {
   let buf = '';
   socket.on('data', data => {
     buf += data.toString();
-    if (buf.length > 1024 * 1024) { socket.destroy(); return; }
+    if (buf.length > MAX_MSG) { socket.destroy(); return; }
     const lines = buf.split('\n');
     buf = lines.pop();
     for (const line of lines) {
@@ -301,7 +333,7 @@ function handle(socket, msg) {
     case 'QUERY_CHAIN':
       send(socket, { type: 'CHAIN', chain: bc.chain });
       send(socket, { type: 'MEMPOOL', txs: bc.mempool });
-      send(socket, { type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
+      send(socket, miningStartPayload());
       break;
     case 'QUERY_UTXO':
       send(socket, { type: 'UTXO', utxos: bc.listUtxo(msg.address) });
@@ -320,7 +352,17 @@ function handle(socket, msg) {
       }
       lockRegistry.set(msg.address, msg.lock);
       save();
+      broadcast({ type: 'LOCK_REG', address: msg.address, lock: msg.lock }, socket);
       send(socket, { type: 'LOCK_OK', lock: msg.lock });
+      break;
+    case 'LOCK_REG':
+      if (typeof msg.address === 'string' && typeof msg.lock === 'string' && msg.lock.length === 64) {
+        if (lockRegistry.get(msg.address) !== msg.lock) {
+          lockRegistry.set(msg.address, msg.lock);
+          save();
+          broadcast({ type: 'LOCK_REG', address: msg.address, lock: msg.lock }, socket);
+        }
+      }
       break;
     case 'QUERY_LOCK': {
       const l = lockRegistry.get(msg.address);
@@ -328,11 +370,28 @@ function handle(socket, msg) {
       send(socket, { type: 'LOCK', lock: l });
       break;
     }
+    case 'QUERY_LOCKS':
+      send(socket, { type: 'LOCKS', locks: Array.from(lockRegistry.entries()) });
+      break;
+    case 'LOCKS':
+      if (Array.isArray(msg.locks)) {
+        let changed = false;
+        for (const [addr, lock] of msg.locks) {
+          if (typeof addr === 'string' && typeof lock === 'string' && lock.length === 64) {
+            if (lockRegistry.get(addr) !== lock) {
+              lockRegistry.set(addr, lock);
+              changed = true;
+            }
+          }
+        }
+        if (changed) save();
+      }
+      break;
     case 'CHAIN':
       if (bc.replaceChain(msg.chain)) {
         save();
-        broadcast({ type: 'CHAIN', chain: bc.chain });
-        broadcast({ type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
+        broadcast({ type: 'CHAIN', chain: bc.chain }, socket);
+        broadcast(miningStartPayload());
       }
       break;
     case 'QUERY_PEERS':
@@ -343,7 +402,7 @@ function handle(socket, msg) {
       break;
     case 'TX':
       if (bc.addTx(msg.tx)) {
-        broadcast({ type: 'TX', tx: msg.tx });
+        broadcast({ type: 'TX', tx: msg.tx }, socket);
         send(socket, { type: 'OK' });
       } else {
         send(socket, { type: 'ERR', reason: 'invalid tx' });
@@ -352,13 +411,13 @@ function handle(socket, msg) {
     case 'BLOCK':
       if (bc.applyBlock(msg.block)) {
         save();
-        broadcast({ type: 'BLOCK', block: msg.block });
-        broadcast({ type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
+        broadcast({ type: 'BLOCK', block: msg.block }, socket);
+        broadcast(miningStartPayload());
         send(socket, { type: 'OK' });
       } else {
         send(socket, { type: 'ERR', reason: 'invalid block' });
         send(socket, { type: 'CHAIN', chain: bc.chain });
-        send(socket, { type: 'MINING_START', lastIndex: bc.getLatest().index, lastHash: bc.getLatest().hash });
+        send(socket, miningStartPayload());
       }
       break;
   }
@@ -371,13 +430,15 @@ function connectPeer(addr) {
   const host = addr.substring(0, idx);
   const port = parseInt(addr.substring(idx + 1));
   if (!host || !Number.isInteger(port)) return;
+  if (host === '0.0.0.0') return;
   const socket = net.connect(port, host, () => {
     peers.set(addr, socket);
     setupSocket(socket);
     send(socket, { type: 'QUERY_PEERS' });
     send(socket, { type: 'QUERY_CHAIN' });
+    send(socket, { type: 'QUERY_LOCKS' });
   });
-  socket.setTimeout(10000);
+  socket.setTimeout(PEER_TIMEOUT);
   socket.on('error', () => peers.delete(addr));
   socket.on('timeout', () => { socket.destroy(); peers.delete(addr); });
   socket.on('close', () => peers.delete(addr));
@@ -385,7 +446,11 @@ function connectPeer(addr) {
 
 const server = net.createServer(socket => setupSocket(socket));
 server.listen(PORT, '0.0.0.0', () => {
-  console.log('Node listening on ' + PORT);
+  console.log('Node listening on ' + PORT + ' | reward=' + bc.reward + ' difficulty=' + bc.difficulty);
 });
+
+setInterval(() => {
+  for (const s of sockets) if (!s.destroyed) send(s, { type: 'QUERY_PEERS' });
+}, PEER_DISCOVERY_INTERVAL);
 
 PEERS.forEach(addr => connectPeer(addr));
