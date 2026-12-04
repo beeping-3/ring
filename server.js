@@ -6,7 +6,9 @@ const DIFFICULTY = 4;
 const REWARD = 30;
 const MAX_PEERS = 8;
 const DATA_FILE = './data.json';
+const LOCK_FILE = './lockreg.json';
 const PEER_TIMEOUT = 10000;
+const MAX_MSG = 1024 * 1024;
 
 function sha256(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
@@ -29,7 +31,7 @@ class Blockchain {
     this.chain = [];
     this.mempool = [];
     this.utxo = new Map();
-    this.spentInMempool = new Set();
+    this.usedLocks = new Set();
     this.createGenesis();
   }
 
@@ -55,10 +57,6 @@ class Blockchain {
     return this.chain[this.chain.length - 1];
   }
 
-  hasUtxo(key) {
-    return this.utxo.has(key) && !this.spentInMempool.has(key);
-  }
-
   addTx(tx) {
     if (!tx || !Array.isArray(tx.inputs) || !Array.isArray(tx.outputs)) return false;
     if (tx.inputs.length === 0 || tx.outputs.length === 0) return false;
@@ -66,12 +64,18 @@ class Blockchain {
     if (this.mempool.some(t => t.hash === tx.hash)) return false;
 
     let totalIn = 0;
+    const seenLocks = new Set();
     for (const i of tx.inputs) {
       if (!Number.isInteger(i.index) || i.index < 0) return false;
+      if (typeof i.secret !== 'string' || i.secret.length < 32) return false;
       const k = utxoKey(i.txHash, i.index);
-      if (!this.hasUtxo(k)) return false;
+      if (!this.utxo.has(k)) return false;
       const u = this.utxo.get(k);
       if (u.amount !== i.amount) return false;
+      if (this.usedLocks.has(u.lock)) return false;
+      if (seenLocks.has(u.lock)) return false;
+      seenLocks.add(u.lock);
+      if (sha256(i.secret) !== u.lock) return false;
       totalIn += i.amount;
     }
 
@@ -79,12 +83,12 @@ class Blockchain {
     for (const o of tx.outputs) {
       if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
       if (typeof o.address !== 'string' || !o.address) return false;
+      if (typeof o.lock !== 'string' || o.lock.length !== 64) return false;
       totalOut += o.amount;
     }
-
     if (totalIn !== totalOut) return false;
 
-    for (const i of tx.inputs) this.spentInMempool.add(utxoKey(i.txHash, i.index));
+    seenLocks.forEach(l => this.usedLocks.add(l));
     this.mempool.push(tx);
     return true;
   }
@@ -103,6 +107,7 @@ class Blockchain {
 
     const txHashes = new Set();
     const usedInputs = new Set();
+    const localLocks = new Set();
     for (const tx of block.transactions) {
       if (tx.hash !== txHash(tx)) return false;
       if (txHashes.has(tx.hash)) return false;
@@ -113,10 +118,18 @@ class Blockchain {
         if (!this.utxo.has(k)) return false;
         if (usedInputs.has(k)) return false;
         usedInputs.add(k);
-        if (this.utxo.get(k).amount !== i.amount) return false;
+        const u = this.utxo.get(k);
+        if (u.amount !== i.amount) return false;
+        if (this.usedLocks.has(u.lock) || localLocks.has(u.lock)) return false;
+        localLocks.add(u.lock);
+        if (sha256(i.secret) !== u.lock) return false;
         totalIn += i.amount;
       }
-      for (const o of tx.outputs) totalOut += o.amount;
+      for (const o of tx.outputs) {
+        if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
+        if (typeof o.lock !== 'string' || o.lock.length !== 64) return false;
+        totalOut += o.amount;
+      }
       if (totalIn !== totalOut) return false;
     }
 
@@ -124,24 +137,22 @@ class Blockchain {
     for (const tx of block.transactions) {
       for (const i of tx.inputs) {
         const k = utxoKey(i.txHash, i.index);
+        const u = this.utxo.get(k);
+        this.usedLocks.add(u.lock);
         this.utxo.delete(k);
-        this.spentInMempool.delete(k);
       }
-      tx.outputs.forEach((o, idx) => this.utxo.set(utxoKey(tx.hash, idx), { address: o.address, amount: o.amount }));
+      tx.outputs.forEach((o, idx) => this.utxo.set(utxoKey(tx.hash, idx), {
+        address: o.address, amount: o.amount, lock: o.lock
+      }));
     }
-    this.utxo.set(utxoKey('cb:' + block.hash, 0), { address: block.coinbase, amount: REWARD });
+    const cbLock = sha256('cb:' + block.hash);
+    this.utxo.set(utxoKey('cb:' + block.hash, 0), {
+      address: block.coinbase, amount: REWARD, lock: cbLock
+    });
 
     const applied = new Set(block.transactions.map(t => t.hash));
     this.mempool = this.mempool.filter(t => !applied.has(t.hash));
-    this.rebuildSpentMempool();
     return true;
-  }
-
-  rebuildSpentMempool() {
-    this.spentInMempool = new Set();
-    for (const tx of this.mempool) {
-      for (const i of tx.inputs) this.spentInMempool.add(utxoKey(i.txHash, i.index));
-    }
   }
 
   validateChain(chain) {
@@ -150,6 +161,7 @@ class Blockchain {
     if (g.index !== 0 || g.parentHash !== '0'.repeat(64)) return false;
     if (!g.hash.startsWith('0'.repeat(DIFFICULTY))) return false;
     const tmpUtxo = new Map();
+    const usedLocks = new Set();
     for (let i = 1; i < chain.length; i++) {
       const b = chain[i];
       const prev = chain[i - 1];
@@ -165,7 +177,10 @@ class Blockchain {
           const k = utxoKey(inp.txHash, inp.index);
           if (!tmpUtxo.has(k) || used.has(k)) return false;
           used.add(k);
-          if (tmpUtxo.get(k).amount !== inp.amount) return false;
+          const u = tmpUtxo.get(k);
+          if (u.amount !== inp.amount) return false;
+          if (usedLocks.has(u.lock)) return false;
+          if (sha256(inp.secret) !== u.lock) return false;
           totalIn += inp.amount;
         }
         for (const o of tx.outputs) {
@@ -175,10 +190,19 @@ class Blockchain {
         if (totalIn !== totalOut) return false;
       }
       for (const tx of b.transactions) {
-        for (const inp of tx.inputs) tmpUtxo.delete(utxoKey(inp.txHash, inp.index));
-        tx.outputs.forEach((o, idx) => tmpUtxo.set(utxoKey(tx.hash, idx), { address: o.address, amount: o.amount }));
+        for (const inp of tx.inputs) {
+          const k = utxoKey(inp.txHash, inp.index);
+          const u = tmpUtxo.get(k);
+          usedLocks.add(u.lock);
+          tmpUtxo.delete(k);
+        }
+        tx.outputs.forEach((o, idx) => tmpUtxo.set(utxoKey(tx.hash, idx), {
+          address: o.address, amount: o.amount, lock: o.lock
+        }));
       }
-      tmpUtxo.set(utxoKey('cb:' + b.hash, 0), { address: b.coinbase, amount: REWARD });
+      tmpUtxo.set(utxoKey('cb:' + b.hash, 0), {
+        address: b.coinbase, amount: REWARD, lock: sha256('cb:' + b.hash)
+      });
     }
     return true;
   }
@@ -189,19 +213,28 @@ class Blockchain {
     this.chain = newChain;
     this.rebuildUtxo();
     this.mempool = [];
-    this.spentInMempool = new Set();
     return true;
   }
 
   rebuildUtxo() {
     this.utxo = new Map();
+    this.usedLocks = new Set();
     for (let i = 1; i < this.chain.length; i++) {
       const b = this.chain[i];
       for (const tx of b.transactions) {
-        for (const inp of tx.inputs) this.utxo.delete(utxoKey(inp.txHash, inp.index));
-        tx.outputs.forEach((o, idx) => this.utxo.set(utxoKey(tx.hash, idx), { address: o.address, amount: o.amount }));
+        for (const inp of tx.inputs) {
+          const k = utxoKey(inp.txHash, inp.index);
+          const u = this.utxo.get(k);
+          if (u) this.usedLocks.add(u.lock);
+          this.utxo.delete(k);
+        }
+        tx.outputs.forEach((o, idx) => this.utxo.set(utxoKey(tx.hash, idx), {
+          address: o.address, amount: o.amount, lock: o.lock
+        }));
       }
-      this.utxo.set(utxoKey('cb:' + b.hash, 0), { address: b.coinbase, amount: REWARD });
+      this.utxo.set(utxoKey('cb:' + b.hash, 0), {
+        address: b.coinbase, amount: REWARD, lock: sha256('cb:' + b.hash)
+      });
     }
   }
 
@@ -209,18 +242,23 @@ class Blockchain {
     const out = [];
     for (const [k, v] of this.utxo) {
       if (v.address !== address) continue;
-      if (this.spentInMempool.has(k)) continue;
+      if (this.usedLocks.has(v.lock)) continue;
       const sep = k.lastIndexOf(':');
-      const h = k.substring(0, sep);
-      const idx = parseInt(k.substring(sep + 1));
-      out.push({ txHash: h, index: idx, amount: v.amount });
+      out.push({
+        txHash: k.substring(0, sep),
+        index: parseInt(k.substring(sep + 1)),
+        amount: v.amount,
+        lock: v.lock
+      });
     }
     return out;
   }
 
   balance(address) {
     let b = 0;
-    for (const [, v] of this.utxo) if (v.address === address) b += v.amount;
+    for (const [, v] of this.utxo) {
+      if (v.address === address && !this.usedLocks.has(v.lock)) b += v.amount;
+    }
     return b;
   }
 }
@@ -230,6 +268,14 @@ const PORT = parseInt(process.argv[2] || '3001');
 const PEERS = process.argv.slice(3).filter(a => a.includes(':'));
 const sockets = new Set();
 const peers = new Map();
+const lockRegistry = new Map();
+
+if (fs.existsSync(LOCK_FILE)) {
+  try {
+    const arr = JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8'));
+    if (Array.isArray(arr)) for (const [k, v] of arr) lockRegistry.set(k, v);
+  } catch (e) {}
+}
 
 if (fs.existsSync(DATA_FILE)) {
   try {
@@ -246,11 +292,16 @@ if (fs.existsSync(DATA_FILE)) {
   }
 }
 
-function save() {
+function saveChain() {
   const tmp = DATA_FILE + '.tmp';
-  const data = JSON.stringify({ chain: bc.chain });
-  fs.writeFileSync(tmp, data);
+  fs.writeFileSync(tmp, JSON.stringify({ chain: bc.chain }));
   fs.renameSync(tmp, DATA_FILE);
+}
+
+function saveLocks() {
+  const tmp = LOCK_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(Array.from(lockRegistry.entries())));
+  fs.renameSync(tmp, LOCK_FILE);
 }
 
 function send(sock, msg) {
@@ -273,6 +324,7 @@ function setupSocket(socket) {
   let buf = '';
   socket.on('data', data => {
     buf += data.toString();
+    if (buf.length > MAX_MSG) { socket.destroy(); return; }
     const lines = buf.split('\n');
     buf = lines.pop();
     for (const line of lines) {
@@ -298,9 +350,28 @@ function handle(socket, msg) {
     case 'QUERY_BALANCE':
       send(socket, { type: 'BALANCE', balance: bc.balance(msg.address) });
       break;
+    case 'REGISTER_LOCK':
+      if (typeof msg.lock !== 'string' || msg.lock.length !== 64) {
+        send(socket, { type: 'ERR', reason: 'bad lock' });
+        break;
+      }
+      if (typeof msg.address !== 'string' || !msg.address) {
+        send(socket, { type: 'ERR', reason: 'bad address' });
+        break;
+      }
+      lockRegistry.set(msg.address, msg.lock);
+      saveLocks();
+      send(socket, { type: 'LOCK_OK', lock: msg.lock });
+      break;
+    case 'QUERY_LOCK': {
+      const l = lockRegistry.get(msg.address);
+      if (!l) { send(socket, { type: 'ERR', reason: 'no lock' }); break; }
+      send(socket, { type: 'LOCK', lock: l });
+      break;
+    }
     case 'CHAIN':
       if (bc.replaceChain(msg.chain)) {
-        save();
+        saveChain();
         broadcast({ type: 'CHAIN', chain: bc.chain }, socket);
         broadcast(miningStartPayload());
       }
@@ -313,7 +384,6 @@ function handle(socket, msg) {
       break;
     case 'TX':
       if (bc.addTx(msg.tx)) {
-        save();
         broadcast({ type: 'TX', tx: msg.tx }, socket);
         send(socket, { type: 'OK' });
       } else {
@@ -323,7 +393,7 @@ function handle(socket, msg) {
     case 'BLOCK': {
       const ok = bc.applyBlock(msg.block);
       if (ok) {
-        save();
+        saveChain();
         broadcast({ type: 'BLOCK', block: msg.block }, socket);
         broadcast(miningStartPayload());
         send(socket, { type: 'OK' });
