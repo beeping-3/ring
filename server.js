@@ -11,7 +11,7 @@ function txHash(tx) {
 }
 
 function blockHash(b) {
-  return sha256(b.index + b.parentHash + JSON.stringify(b.transactions || []) + b.coinbase + b.nonce);
+  return sha256(b.index + b.parentHash + JSON.stringify(b.transactions || []) + b.coinbase + (b.coinbaseLock || '') + b.nonce);
 }
 
 class Blockchain {
@@ -37,7 +37,8 @@ class Blockchain {
       nonce: nonce - 1,
       parentHash: '0'.repeat(64),
       transactions: [],
-      coinbase: null
+      coinbase: null,
+      coinbaseLock: null
     });
   }
 
@@ -122,7 +123,9 @@ class Blockchain {
         address: o.address, amount: o.amount, lock: o.lock
       }));
     }
-    const cbLock = lockRegistry.get(block.coinbase) || sha256('cb:' + block.hash);
+    const cbLock = (block.coinbaseLock && block.coinbaseLock.length === 64)
+      ? block.coinbaseLock
+      : sha256('cb:' + block.hash);
     this.utxo.set('cb:' + block.hash + ':0', {
       address: block.coinbase, amount: this.reward, lock: cbLock
     });
@@ -170,9 +173,11 @@ class Blockchain {
           address: o.address, amount: o.amount, lock: o.lock
         }));
       }
+      const cbLock = (b.coinbaseLock && b.coinbaseLock.length === 64)
+        ? b.coinbaseLock
+        : sha256('cb:' + b.hash);
       tmpUtxo.set('cb:' + b.hash + ':0', {
-        address: b.coinbase, amount: this.reward,
-        lock: lockRegistry.get(b.coinbase) || sha256('cb:' + b.hash)
+        address: b.coinbase, amount: this.reward, lock: cbLock
       });
     }
     return true;
@@ -197,9 +202,11 @@ class Blockchain {
           address: o.address, amount: o.amount, lock: o.lock
         }));
       }
+      const cbLock = (b.coinbaseLock && b.coinbaseLock.length === 64)
+        ? b.coinbaseLock
+        : sha256('cb:' + b.hash);
       this.utxo.set('cb:' + b.hash + ':0', {
-        address: b.coinbase, amount: this.reward,
-        lock: lockRegistry.get(b.coinbase) || sha256('cb:' + b.hash)
+        address: b.coinbase, amount: this.reward, lock: cbLock
       });
     }
   }
