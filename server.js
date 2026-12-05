@@ -15,6 +15,7 @@ const DAILY_BUDGET = 30000;
 const MINUTE_POOL = DAILY_BUDGET / 1440;
 const SYNC_INTERVAL = 15000;
 const RELAY_TTL = 120000;
+const MIN_REMOTE_PEERS = 1;
 
 let data = { users: {}, txs: {}, peers: [] };
 
@@ -86,8 +87,6 @@ function checkAuth(username, password) {
     return hashPassword(u.salt, password) === u.hash;
 }
 
-let announced = new Set();
-
 function announceTxs(txs, users, origin) {
     for (const peer of data.peers) {
         fetch(peer + '/api/announce', {
@@ -105,7 +104,7 @@ async function syncWithPeers() {
             const remote = await res.json();
             let mergedTx = 0, mergedUser = 0;
             for (const id in (remote.txs || {})) {
-                if (!data.txs[id]) { data.txs[id] = remote.txs[id]; announced.add(id); mergedTx++; }
+                if (!data.txs[id]) { data.txs[id] = remote.txs[id]; mergedTx++; }
             }
             for (const name in (remote.users || {})) {
                 if (!data.users[name]) { data.users[name] = remote.users[name]; mergedUser++; }
@@ -122,7 +121,6 @@ async function syncWithPeers() {
             }
         } catch (e) {}
     }
-    if (announced.size > 5000) announced = new Set();
 }
 setInterval(syncWithPeers, SYNC_INTERVAL);
 
@@ -152,13 +150,13 @@ setInterval(minuteJob, 60000);
 const pendingTasks = {};
 
 function relayTargets() {
-    const others = data.peers.filter(p => !isSelfUrl(p));
-    if (others.length) return others;
-    return [PUBLIC_URL.replace(/\/+$/, '')];
+    return data.peers.filter(p => !isSelfUrl(p));
 }
 
 function makeTask() {
-    const peer = relayTargets()[Math.floor(Math.random() * relayTargets().length)];
+    const targets = relayTargets();
+    if (!targets.length) return null;
+    const peer = targets[Math.floor(Math.random() * targets.length)];
     return {
         id: crypto.randomBytes(6).toString('hex'),
         peer,
@@ -178,7 +176,7 @@ function noteRelay(nonce) {
 }
 
 async function verifyRelay(task) {
-    if (isSelfUrl(task.peer)) return true;
+    if (!task || isSelfUrl(task.peer)) return false;
     try {
         const r = await fetch(task.peer + '/api/relay/confirm/' + task.nonce, { signal: AbortSignal.timeout(5000) }).then(x => x.json());
         return !!r.seen;
@@ -288,7 +286,11 @@ const server = http.createServer(async (req, res) => {
             const { username, password } = await parseBody(req);
             if (!checkAuth(username, password)) return sendJSON(res, { success: false, error: 'Wrong username or password' }, 401);
             lastSeen[username] = Date.now();
+            if (relayTargets().length < MIN_REMOTE_PEERS) {
+                return sendJSON(res, { success: false, error: 'No remote peers configured; relaying requires at least one other node' }, 400);
+            }
             const task = pendingTasks[username] || makeTask();
+            if (!task) return sendJSON(res, { success: false, error: 'No remote peers available' }, 400);
             pendingTasks[username] = task;
             return sendJSON(res, { success: true, task, minutePool: MINUTE_POOL });
         }
@@ -308,7 +310,7 @@ const server = http.createServer(async (req, res) => {
                 console.log(`Relay NOT verified: ${username} -> ${task.peer}`);
             }
             const next = makeTask();
-            pendingTasks[username] = next;
+            if (next) pendingTasks[username] = next;
             return sendJSON(res, { success: true, task: next, verified, relaysDone: minuteShares[username] || 0 });
         }
 
@@ -319,7 +321,7 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'POST' && p === '/api/announce') {
             const { txs, users, origin } = await parseBody(req);
             const relayTxs = [], relayUsers = [];
-            for (const t of (txs || [])) if (t && t.id && !data.txs[t.id]) { data.txs[t.id] = t; announced.add(t.id); relayTxs.push(t); }
+            for (const t of (txs || [])) if (t && t.id && !data.txs[t.id]) { data.txs[t.id] = t; relayTxs.push(t); }
             for (const [name, u] of Object.entries(users || {})) {
                 if (!data.users[name] || (u.createdAt || 0) < (data.users[name].createdAt || 0)) {
                     data.users[name] = u; relayUsers.push([name, u]);
