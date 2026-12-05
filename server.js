@@ -175,7 +175,7 @@ class RingNode {
             }
         });
         
-        server.listen(this.port, () => {
+        server.listen(this.port, '0.0.0.0', () => {
             console.log(`Ring node started on port ${this.port}`);
         });
     }
