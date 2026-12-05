@@ -14,7 +14,7 @@ const LEGACY = path.join(__dirname, 'ring_data.json');
 
 const DAILY_BUDGET = 30000;
 const MINUTE_POOL = DAILY_BUDGET / 1440;
-const SYNC_INTERVAL = 15000;
+const SYNC_INTERVAL = 180000;
 const RELAY_TTL = 180000;
 const PEER_TTL = 120000;
 const WINDOW = 60000;
