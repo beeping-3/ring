@@ -3,7 +3,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-const INITIAL_ADDRESS = 'RINGc01ec6e78bbf29166a6649e7699c0a0e';
+const INITIAL_ADDRESS = 'RING1baf13ada65eb2ce729b910791375067';
 
 class RingNode {
     constructor(port = 3001) {
