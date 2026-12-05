@@ -269,7 +269,7 @@ function file(res, name, type) {
 function body(req) {
     return new Promise((resolve, reject) => {
         let b = '';
-        req.on('data', c => { if ((b += c).length > 500000) { reject(new Error('too large')); req.destroy(); } });
+        req.on('data', c => { if ((b += c).length > 200000) { reject(new Error('too large')); req.destroy(); } });
         req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch (e) { reject(e); } });
         req.on('error', reject);
     });
@@ -365,52 +365,6 @@ const server = http.createServer(async (req, res) => {
             return send(res, { success: true });
         }
 
-        if (req.method === 'POST' && p === '/api/profile/export') {
-            if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password } = await body(req);
-            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
-            const u = data.users[username];
-            return send(res, {
-                success: true,
-                profile: {
-                    version: 1,
-                    username,
-                    salt: u.salt,
-                    hash: u.hash,
-                    publicKey: u.publicKey || null,
-                    privateKeyEnc: u.privateKeyEnc || null,
-                    createdAt: u.createdAt || null
-                }
-            });
-        }
-
-        if (req.method === 'POST' && p === '/api/profile/import') {
-            if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { profile } = await body(req);
-            if (!profile || typeof profile !== 'object') return send(res, { success: false, error: 'bad profile' }, 400);
-            const { username, salt, hash, publicKey, privateKeyEnc, createdAt } = profile;
-            if (typeof username !== 'string' || !/^[a-zA-Z0-9_]{3,24}$/.test(username)) return send(res, { success: false, error: 'bad username' }, 400);
-            if (typeof salt !== 'string' || !/^[a-f0-9]{16}$/.test(salt)) return send(res, { success: false, error: 'bad salt' }, 400);
-            if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return send(res, { success: false, error: 'bad hash' }, 400);
-            if (publicKey && (typeof publicKey !== 'string' || publicKey.length > 4096)) return send(res, { success: false, error: 'bad publicKey' }, 400);
-            if (privateKeyEnc && (typeof privateKeyEnc !== 'string' || privateKeyEnc.length > 4096)) return send(res, { success: false, error: 'bad privateKeyEnc' }, 400);
-            if (data.users[username]) {
-                if (data.users[username].hash !== hash) return send(res, { success: false, error: 'username taken by different profile' }, 409);
-                if (publicKey && !data.users[username].publicKey) {
-                    data.users[username].publicKey = publicKey;
-                    data.users[username].privateKeyEnc = privateKeyEnc;
-                    persist();
-                }
-                return send(res, { success: true, already: true });
-            }
-            const user = { salt, hash, createdAt: createdAt || Date.now() };
-            if (publicKey) { user.publicKey = publicKey; user.privateKeyEnc = privateKeyEnc; }
-            data.users[username] = user;
-            persist();
-            announce([{ type: 'user.register', name: username, salt: user.salt, hash: user.hash, publicKey: user.publicKey, privateKeyEnc: user.privateKeyEnc, ts: Date.now() }], SELF);
-            return send(res, { success: true });
-        }
-
         if (req.method === 'POST' && p === '/api/audit') {
             if (!rateOk(ip, 'audit')) return send(res, { success: false, error: 'rate limited' }, 429);
             const { username, password, target, checksum: claimed, ok } = await body(req);
@@ -433,11 +387,13 @@ const server = http.createServer(async (req, res) => {
 
         if (req.method === 'POST' && p === '/api/register') {
             if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password, publicKey, privateKeyEnc } = await body(req);
+            const { username, password, publicKey, privateKeyEnc, saltHex } = await body(req);
             if (!/^[a-zA-Z0-9_]{3,24}$/.test(username)) return send(res, { success: false, error: 'bad username' }, 400);
             if (typeof password !== 'string' || password.length < 3) return send(res, { success: false, error: 'bad password' }, 400);
             if (data.users[username]) return send(res, { success: false, error: 'taken' }, 400);
-            const salt = crypto.randomBytes(8).toString('hex');
+            let salt;
+            if (typeof saltHex === 'string' && /^[a-f0-9]{16}$/.test(saltHex)) salt = saltHex;
+            else salt = crypto.randomBytes(8).toString('hex');
             const user = { salt, hash: hashPassword(salt, password), createdAt: Date.now() };
             if (typeof publicKey === 'string' && typeof privateKeyEnc === 'string' && publicKey && privateKeyEnc) {
                 if (publicKey.length > 4096 || privateKeyEnc.length > 4096) return send(res, { success: false, error: 'keys too large' }, 400);
