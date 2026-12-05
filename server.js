@@ -26,6 +26,7 @@ const WINDOW = 60000;
 const MIN_REMOTE_PEERS = 1;
 const RATE_WINDOW = 60000;
 const RATE = { auth: 20, write: 60, audit: 30 };
+const MINUTES_HISTORY = 60;
 
 function normalize(url) {
     try {
@@ -52,7 +53,8 @@ let data = {
     peers: {},
     lastAudit: {},
     carry: 0,
-    lastMinute: 0
+    lastMinute: 0,
+    minutes: []
 };
 
 function persist() {
@@ -63,7 +65,8 @@ function persist() {
 if (fs.existsSync(DATA_FILE)) {
     try {
         const parsed = JSON.parse(fs.readFileSync(DATA_FILE));
-        if (parsed && parsed.users) data = Object.assign({ users: {}, txs: {}, peers: {}, lastAudit: {}, carry: 0, lastMinute: 0 }, parsed);
+        if (parsed && parsed.users) data = Object.assign({ users: {}, txs: {}, peers: {}, lastAudit: {}, carry: 0, lastMinute: 0, minutes: [] }, parsed);
+        if (!Array.isArray(data.minutes)) data.minutes = [];
     } catch (e) {
         console.error('Data file corrupted, starting fresh');
     }
@@ -178,15 +181,18 @@ function minuteJob() {
         if (data.lastAudit[u] >= from) counts[u] = (counts[u] || 0) + 1;
     }
     const workers = Object.keys(counts);
+    const carryBefore = data.carry || 0;
     if (workers.length < MIN_AUDITS_PER_MINUTE) {
-        data.carry = round((data.carry || 0) + MINUTE_POOL);
+        data.carry = round(carryBefore + MINUTE_POOL);
         data.lastMinute = now;
+        data.minutes.push({ ts: now, auditors: workers.length, relays: 0, distributed: 0, carry: data.carry });
+        if (data.minutes.length > MINUTES_HISTORY) data.minutes.splice(0, data.minutes.length - MINUTES_HISTORY);
         persist();
         console.log(`Minute: only ${workers.length} auditors (< ${MIN_AUDITS_PER_MINUTE}), carry=${data.carry}`);
         return;
     }
     const total = workers.reduce((s, u) => s + counts[u], 0);
-    const pool = MINUTE_POOL + (data.carry || 0);
+    const pool = MINUTE_POOL + carryBefore;
     let distributed = 0;
     const out = [];
     for (const u of workers) {
@@ -198,6 +204,8 @@ function minuteJob() {
     }
     data.carry = round(Math.max(0, pool - distributed));
     data.lastMinute = now;
+    data.minutes.push({ ts: now, auditors: workers.length, relays: total, distributed: round(distributed), carry: data.carry });
+    if (data.minutes.length > MINUTES_HISTORY) data.minutes.splice(0, data.minutes.length - MINUTES_HISTORY);
     persist();
     if (out.length) announce(out, SELF);
     console.log(`Minute: ${workers.length} auditors, distributed ${distributed.toFixed(8)}, carry=${data.carry}`);
@@ -272,6 +280,46 @@ const server = http.createServer(async (req, res) => {
 
         if (req.method === 'GET' && p === '/api/checksum') {
             return send(res, { success: true, self: SELF, checksum: checksum() });
+        }
+
+        if (req.method === 'GET' && p === '/api/stats') {
+            const now = Date.now();
+            const from = now - WINDOW;
+            let totalEmitted = 0;
+            let totalTx = 0;
+            for (const id in data.txs) {
+                totalTx++;
+                const t = data.txs[id];
+                if (t.from === null) totalEmitted += t.amount;
+            }
+            const auditors = {};
+            let relaysThisMinute = 0;
+            for (const u in data.lastAudit) {
+                if (data.lastAudit[u] >= from) { auditors[u] = true; relaysThisMinute++; }
+            }
+            const auditorsNow = Object.keys(auditors).length;
+            const carry = data.carry || 0;
+            const nextPool = round(MINUTE_POOL + carry);
+            return send(res, {
+                success: true,
+                self: SELF,
+                uptimeSec: Math.floor(process.uptime()),
+                livePeers: livePeers().length,
+                totalUsers: Object.keys(data.users).length,
+                totalTx,
+                totalEmitted: round(totalEmitted),
+                auditorsNow,
+                relaysThisMinute,
+                minutePool: MINUTE_POOL,
+                carry: round(carry),
+                nextPool,
+                dailyBudget: DAILY_BUDGET,
+                minAuditsPerMinute: MIN_AUDITS_PER_MINUTE
+            });
+        }
+
+        if (req.method === 'GET' && p === '/api/minutes') {
+            return send(res, { success: true, minutes: data.minutes || [] });
         }
 
         if (req.method === 'POST' && p === '/api/audit') {
