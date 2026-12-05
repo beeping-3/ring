@@ -48,17 +48,6 @@ function round(n) {
 
 let events = [];
 
-function apply(e) {
-    if (e.type === 'user.register') return true;
-    if (e.type === 'tx.transfer') return true;
-    if (e.type === 'peer.add') return true;
-    if (e.type === 'peer.ping') return true;
-    if (e.type === 'peer.drop') return true;
-    if (e.type === 'witness.relay') return false;
-    if (e.type === 'witness.check') return false;
-    return false;
-}
-
 function append(e) {
     e.id = e.id || crypto.randomBytes(12).toString('hex');
     e.ts = e.ts || Date.now();
@@ -106,6 +95,15 @@ const seeds = [];
 if (process.argv[3]) seeds.push(process.argv[3]);
 if (process.env.PEERS) for (const p of process.env.PEERS.split(',')) if (p.trim()) seeds.push(p.trim());
 for (const s of seeds) append({ type: 'peer.add', url: s });
+for (const s of seeds) {
+    const target = normalize(s);
+    if (!target || isSelf(target)) continue;
+    fetch(target + '/api/announce', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ events: [{ type: 'peer.add', url: SELF, ts: Date.now() }], origin: SELF })
+    }).catch(() => {});
+}
 
 function projection(now) {
     now = now || Date.now();
@@ -181,7 +179,6 @@ function projection(now) {
         if (!txs[w.txId]) continue;
         const tx = txs[w.txId];
         if (tx.from === w.by || tx.to === w.by) continue;
-        if (w.checkRewarded) continue;
         const key = 'check:' + w.txId;
         if (!witnessedCheck[key]) {
             witnessedCheck[key] = true;
@@ -198,10 +195,6 @@ function checkAuth(name, password) {
     const u = p.users[name];
     if (!u) return false;
     return crypto.scryptSync(password, u.salt, 32).toString('hex') === u.hash;
-}
-
-function balance(name) {
-    return projection().balances[name] || 0;
 }
 
 function livePeers(p) {
