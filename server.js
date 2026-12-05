@@ -48,8 +48,7 @@ class Blockchain {
   calculateReward() {
     if (this.chain.length < 2) return roundReward(TOTAL_SUPPLY_PER_WINDOW / 100);
     const window = this.chain.slice(-REWARD_WINDOW);
-    const blocks = window.length;
-    if (blocks === 0) return roundReward(TOTAL_SUPPLY_PER_WINDOW / 100);
+    if (window.length === 0) return roundReward(TOTAL_SUPPLY_PER_WINDOW / 100);
     const miners = new Set(window.map(b => b.coinbase)).size;
     const perBlock = TOTAL_SUPPLY_PER_WINDOW / REWARD_WINDOW;
     const share = perBlock / Math.max(1, miners);
@@ -59,15 +58,17 @@ class Blockchain {
   nextDifficulty() {
     if (this.chain.length < 2) return MIN_DIFFICULTY;
     const latest = this.chain[this.chain.length - 1];
+    if (this.chain.length < 10) return latest.difficulty;
     const window = this.chain.slice(-DIFFICULTY_WINDOW);
-    if (window.length < 2) return latest.difficulty;
+    if (window.length < 10) return latest.difficulty;
     const times = window.map(b => b.timestamp || 0).filter(t => t > 0).sort((a, b) => a - b);
-    if (times.length < 2) return latest.difficulty;
+    if (times.length < 10) return latest.difficulty;
     const totalTime = times[times.length - 1] - times[0];
     const avgTime = totalTime / (times.length - 1);
-    let diff = latest.difficulty;
-    if (avgTime < TARGET_BLOCK_MS * 0.7) diff++;
-    else if (avgTime > TARGET_BLOCK_MS * 1.3) diff--;
+    if (avgTime <= 0) return latest.difficulty;
+    const ratio = TARGET_BLOCK_MS / avgTime;
+    const adjustment = Math.log2(ratio) * 0.5;
+    let diff = Math.round(latest.difficulty + adjustment);
     return Math.max(MIN_DIFFICULTY, Math.min(MAX_DIFFICULTY, diff));
   }
 
@@ -99,39 +100,39 @@ class Blockchain {
 
   addTx(tx) {
     if (!tx || typeof tx.hash !== 'string') return false;
-    if (tx.hash !== txHash(tx)) return false;
-    if (this.mempool.some(t => t.hash === tx.hash)) return false;
+    if (tx.hash !== txHash(tx)) { console.log('addTx: bad tx hash'); return false; }
+    if (this.mempool.some(t => t.hash === tx.hash)) { console.log('addTx: already in mempool'); return false; }
     let totalIn = 0, totalOut = 0;
     const seen = new Set();
     for (const i of tx.inputs) {
       const k = i.txHash + ':' + i.index;
-      if (!this.utxo.has(k)) return false;
-      if (this.isSpentInMempool(k)) return false;
-      if (seen.has(k)) return false;
+      if (!this.utxo.has(k)) { console.log('addTx: no utxo ' + k); return false; }
+      if (this.isSpentInMempool(k)) { console.log('addTx: spent in mempool ' + k); return false; }
+      if (seen.has(k)) { console.log('addTx: duplicate input ' + k); return false; }
       seen.add(k);
       const u = this.utxo.get(k);
-      if (u.amount !== i.amount) return false;
-      if (sha256(i.secret) !== u.lock) return false;
+      if (u.amount !== i.amount) { console.log('addTx: bad amount ' + k + ' ' + u.amount + ' vs ' + i.amount); return false; }
+      if (sha256(i.secret) !== u.lock) { console.log('addTx: bad secret ' + k); return false; }
       totalIn += i.amount;
     }
     for (const o of tx.outputs) {
-      if (typeof o.amount !== 'number' || o.amount <= 0) return false;
-      if (typeof o.lock !== 'string' || o.lock.length !== 64) return false;
+      if (typeof o.amount !== 'number' || o.amount <= 0) { console.log('addTx: bad output amount'); return false; }
+      if (typeof o.lock !== 'string' || o.lock.length !== 64) { console.log('addTx: bad output lock'); return false; }
       totalOut += o.amount;
     }
-    if (Math.abs(totalIn - totalOut) > 0.0001) return false;
+    if (Math.abs(totalIn - totalOut) > 0.0001) { console.log('addTx: sum mismatch ' + totalIn + ' vs ' + totalOut); return false; }
     this.mempool.push(tx);
     return true;
   }
 
   applyBlock(block) {
     const latest = this.getLatest();
-    if (block.parentHash !== latest.hash) return false;
-    if (block.index !== latest.index + 1) return false;
-    if (block.reward !== this.calculateReward()) return false;
-    if (block.difficulty !== this.nextDifficulty()) return false;
-    if (blockHash(block) !== block.hash) return false;
-    if (!block.hash.startsWith('0'.repeat(block.difficulty))) return false;
+    if (block.parentHash !== latest.hash) { console.log('applyBlock: bad parent'); return false; }
+    if (block.index !== latest.index + 1) { console.log('applyBlock: bad index'); return false; }
+    if (block.reward !== this.calculateReward()) { console.log('applyBlock: bad reward ' + block.reward + ' vs ' + this.calculateReward()); return false; }
+    if (block.difficulty !== this.nextDifficulty()) { console.log('applyBlock: bad difficulty ' + block.difficulty + ' vs ' + this.nextDifficulty()); return false; }
+    if (blockHash(block) !== block.hash) { console.log('applyBlock: bad hash'); return false; }
+    if (!block.hash.startsWith('0'.repeat(block.difficulty))) { console.log('applyBlock: bad pow'); return false; }
 
     const usedInBlock = new Set();
     const txHashes = new Set();
