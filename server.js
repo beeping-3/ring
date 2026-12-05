@@ -372,6 +372,7 @@ function handle(socket, msg) {
         save();
         broadcast({ type: 'CHAIN', chain: bc.chain }, socket);
         broadcast(miningStartPayload());
+        broadcast({ type: 'MEMPOOL', txs: bc.mempool }, socket);
       }
       break;
     case 'QUERY_PEERS':
@@ -393,6 +394,7 @@ function handle(socket, msg) {
         save();
         broadcast({ type: 'BLOCK', block: msg.block }, socket);
         broadcast(miningStartPayload());
+        broadcast({ type: 'MEMPOOL', txs: bc.mempool });
         send(socket, { type: 'OK' });
       } else {
         send(socket, { type: 'ERR', reason: 'invalid block' });
