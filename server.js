@@ -61,16 +61,26 @@ class RingNode {
     
     createGenesisBlock() {
         if (this.blocks.length === 0) {
+            const initialTx = {
+                from: 'SYSTEM',
+                to: 'INITIAL_REWARD',
+                amount: 10.0,
+                timestamp: Date.now(),
+                id: crypto.randomBytes(16).toString('hex'),
+                note: 'Initial reward pool'
+            };
+            
             const genesisBlock = {
                 index: 0,
                 timestamp: Date.now(),
-                transactions: [],
+                transactions: [initialTx],
                 previousHash: '0'.repeat(64),
-                hash: this.calculateHash(0, Date.now(), [], '0'.repeat(64)),
+                hash: this.calculateHash(0, Date.now(), [initialTx], '0'.repeat(64)),
                 nonce: 0
             };
             this.blocks.push(genesisBlock);
             this.saveState();
+            console.log('Genesis block created with 10 RING initial reward');
         }
     }
     
@@ -118,19 +128,17 @@ class RingNode {
             } else if (req.url === '/get-task' && req.method === 'GET') {
                 const url = new URL(req.url, `http://localhost:${this.port}`);
                 const minerId = url.searchParams.get('minerId');
-                if (minerId && this.transactions.length > 0) {
-                    const task = {
-                        blockIndex: this.blocks.length,
-                        timestamp: Date.now(),
-                        transactions: [...this.transactions],
-                        previousHash: this.blocks[this.blocks.length - 1].hash,
-                        difficulty: this.difficulty
-                    };
+                const task = {
+                    blockIndex: this.blocks.length,
+                    timestamp: Date.now(),
+                    transactions: [...this.transactions],
+                    previousHash: this.blocks[this.blocks.length - 1].hash,
+                    difficulty: this.difficulty
+                };
+                if (minerId) {
                     this.miners.set(minerId, { lastRequest: Date.now() });
-                    res.end(JSON.stringify({ task }));
-                } else {
-                    res.end(JSON.stringify({ task: null }));
                 }
+                res.end(JSON.stringify({ task }));
             } else if (req.url === '/submit-result' && req.method === 'POST') {
                 let body = '';
                 req.on('data', chunk => body += chunk);
@@ -144,6 +152,23 @@ class RingNode {
                         res.end(JSON.stringify({ error: 'Invalid result' }));
                     }
                 });
+            } else if (req.url === '/claim-initial' && req.method === 'POST') {
+                let body = '';
+                req.on('data', chunk => body += chunk);
+                req.on('end', () => {
+                    const { address } = JSON.parse(body);
+                    if (address) {
+                        const claimed = this.claimInitialReward(address);
+                        if (claimed) {
+                            res.end(JSON.stringify({ success: true, amount: 10.0 }));
+                        } else {
+                            res.end(JSON.stringify({ success: false, message: 'Already claimed or invalid' }));
+                        }
+                    } else {
+                        res.statusCode = 400;
+                        res.end(JSON.stringify({ error: 'Address required' }));
+                    }
+                });
             } else {
                 res.statusCode = 404;
                 res.end(JSON.stringify({ error: 'Not found' }));
@@ -153,6 +178,34 @@ class RingNode {
         server.listen(this.port, () => {
             console.log(`Ring node started on port ${this.port}`);
         });
+    }
+    
+    claimInitialReward(address) {
+        const initialTx = this.blocks[0].transactions.find(tx => 
+            tx.from === 'SYSTEM' && tx.to === 'INITIAL_REWARD' && tx.amount === 10.0
+        );
+        
+        if (!initialTx) return false;
+        
+        const alreadyClaimed = this.blocks.some(block => 
+            block.transactions.some(tx => 
+                tx.from === 'INITIAL_REWARD' && tx.to === address
+            )
+        );
+        
+        if (alreadyClaimed) return false;
+        
+        const claimTx = {
+            from: 'INITIAL_REWARD',
+            to: address,
+            amount: 10.0,
+            timestamp: Date.now(),
+            id: crypto.randomBytes(16).toString('hex'),
+            note: 'Initial reward claim'
+        };
+        
+        this.transactions.push(claimTx);
+        return true;
     }
     
     startMiningDispatcher() {
@@ -171,7 +224,7 @@ class RingNode {
             const rewardTx = {
                 from: 'SYSTEM',
                 to: result.minerAddress,
-                amount: result.reward,
+                amount: result.reward || this.miningReward,
                 timestamp: Date.now(),
                 id: crypto.randomBytes(16).toString('hex')
             };
@@ -191,14 +244,14 @@ class RingNode {
             this.transactions = [];
             this.saveState();
             
-            console.log(`New block mined: #${newBlock.index}`);
+            console.log(`New block mined: #${newBlock.index} by ${result.minerAddress}`);
         }
     }
     
     receiveTransaction(transaction) {
         if (this.isValidTransaction(transaction)) {
             this.transactions.push(transaction);
-            console.log(`Transaction received: ${transaction.from} -> ${transaction.to}: ${transaction.amount} RING`);
+            console.log(`Transaction: ${transaction.from} -> ${transaction.to}: ${transaction.amount} RING`);
         }
     }
     
