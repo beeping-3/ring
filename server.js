@@ -3,6 +3,8 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
+const INITIAL_ADDRESS = 'RINGa1b2c3d4e5f6g7h8i9j0k1l2m3n4o5';
+
 class RingNode {
     constructor(port = 3001) {
         this.port = port;
@@ -63,11 +65,10 @@ class RingNode {
         if (this.blocks.length === 0) {
             const initialTx = {
                 from: 'SYSTEM',
-                to: 'INITIAL_REWARD',
+                to: INITIAL_ADDRESS,
                 amount: 10.0,
                 timestamp: Date.now(),
-                id: crypto.randomBytes(16).toString('hex'),
-                note: 'Initial reward pool'
+                id: crypto.randomBytes(16).toString('hex')
             };
             
             const genesisBlock = {
@@ -80,7 +81,7 @@ class RingNode {
             };
             this.blocks.push(genesisBlock);
             this.saveState();
-            console.log('Genesis block created with 10 RING initial reward');
+            console.log(`Genesis block: 10 RING to ${INITIAL_ADDRESS}`);
         }
     }
     
@@ -91,7 +92,16 @@ class RingNode {
     
     startServer() {
         const server = http.createServer((req, res) => {
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+            res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
             res.setHeader('Content-Type', 'application/json');
+            
+            if (req.method === 'OPTIONS') {
+                res.statusCode = 200;
+                res.end();
+                return;
+            }
             
             if (req.url === '/status' && req.method === 'GET') {
                 res.end(JSON.stringify(this.getStatus()));
@@ -152,23 +162,6 @@ class RingNode {
                         res.end(JSON.stringify({ error: 'Invalid result' }));
                     }
                 });
-            } else if (req.url === '/claim-initial' && req.method === 'POST') {
-                let body = '';
-                req.on('data', chunk => body += chunk);
-                req.on('end', () => {
-                    const { address } = JSON.parse(body);
-                    if (address) {
-                        const claimed = this.claimInitialReward(address);
-                        if (claimed) {
-                            res.end(JSON.stringify({ success: true, amount: 10.0 }));
-                        } else {
-                            res.end(JSON.stringify({ success: false, message: 'Already claimed or invalid' }));
-                        }
-                    } else {
-                        res.statusCode = 400;
-                        res.end(JSON.stringify({ error: 'Address required' }));
-                    }
-                });
             } else {
                 res.statusCode = 404;
                 res.end(JSON.stringify({ error: 'Not found' }));
@@ -178,34 +171,6 @@ class RingNode {
         server.listen(this.port, '0.0.0.0', () => {
             console.log(`Ring node started on port ${this.port}`);
         });
-    }
-    
-    claimInitialReward(address) {
-        const initialTx = this.blocks[0].transactions.find(tx => 
-            tx.from === 'SYSTEM' && tx.to === 'INITIAL_REWARD' && tx.amount === 10.0
-        );
-        
-        if (!initialTx) return false;
-        
-        const alreadyClaimed = this.blocks.some(block => 
-            block.transactions.some(tx => 
-                tx.from === 'INITIAL_REWARD' && tx.to === address
-            )
-        );
-        
-        if (alreadyClaimed) return false;
-        
-        const claimTx = {
-            from: 'INITIAL_REWARD',
-            to: address,
-            amount: 10.0,
-            timestamp: Date.now(),
-            id: crypto.randomBytes(16).toString('hex'),
-            note: 'Initial reward claim'
-        };
-        
-        this.transactions.push(claimTx);
-        return true;
     }
     
     startMiningDispatcher() {
