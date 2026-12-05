@@ -1,9 +1,14 @@
 const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
-const url = require('url');
+const path = require('path');
 
 const PORT = process.argv[2];
+if (!PORT) {
+    console.error('Usage: node server.js <port>');
+    process.exit(1);
+}
+
 const DATA_FILE = 'ring_data.json';
 
 let data = {
@@ -14,7 +19,11 @@ let data = {
 };
 
 if (fs.existsSync(DATA_FILE)) {
-    data = JSON.parse(fs.readFileSync(DATA_FILE));
+    try {
+        data = JSON.parse(fs.readFileSync(DATA_FILE));
+    } catch (e) {
+        console.error('Error reading data file, resetting.');
+    }
 }
 
 function saveData() {
@@ -33,9 +42,29 @@ function getBalance(address) {
     return data.wallets[address].balance || 0;
 }
 
-function sendJSON(res, obj) {
-    res.writeHead(200, {'Content-Type': 'application/json'});
+function sendJSON(res, obj, status = 200) {
+    res.writeHead(status, {
+        'Content-Type': 'application/json',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type'
+    });
     res.end(JSON.stringify(obj));
+}
+
+function serveFile(res, filePath, contentType) {
+    fs.readFile(filePath, (err, content) => {
+        if (err) {
+            res.writeHead(404);
+            res.end('Not found');
+        } else {
+            res.writeHead(200, { 
+                'Content-Type': contentType,
+                'Access-Control-Allow-Origin': '*'
+            });
+            res.end(content);
+        }
+    });
 }
 
 function parseBody(req) {
@@ -49,15 +78,32 @@ function parseBody(req) {
                 reject(e);
             }
         });
+        req.on('error', reject);
     });
 }
 
 const server = http.createServer(async (req, res) => {
-    const parsedUrl = url.parse(req.url, true);
+    const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
     const pathname = parsedUrl.pathname;
     const method = req.method;
 
+    if (method === 'OPTIONS') {
+        res.writeHead(204, {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type'
+        });
+        return res.end();
+    }
+
     try {
+        if (pathname === '/' || pathname === '/wallet.html') {
+            return serveFile(res, path.join(__dirname, 'wallet.html'), 'text/html');
+        }
+        if (pathname === '/earner.html') {
+            return serveFile(res, path.join(__dirname, 'earner.html'), 'text/html');
+        }
+
         if (method === 'POST' && pathname === '/api/wallet/create') {
             const wallet = generateWallet();
             data.wallets[wallet.address] = {
@@ -66,9 +112,10 @@ const server = http.createServer(async (req, res) => {
                 createdAt: Date.now()
             };
             saveData();
-            sendJSON(res, { success: true, wallet });
+            return sendJSON(res, { success: true, wallet });
         }
-        else if (method === 'POST' && pathname === '/api/wallet/import') {
+        
+        if (method === 'POST' && pathname === '/api/wallet/import') {
             const body = await parseBody(req);
             const privateKey = body.privateKey;
             const publicKey = crypto.createHash('sha256').update(privateKey).digest('hex');
@@ -83,29 +130,31 @@ const server = http.createServer(async (req, res) => {
                 saveData();
             }
             
-            sendJSON(res, { success: true, wallet: { address, privateKey, publicKey } });
+            return sendJSON(res, { success: true, wallet: { address, privateKey, publicKey } });
         }
-        else if (method === 'GET' && pathname.startsWith('/api/balance/')) {
+        
+        if (method === 'GET' && pathname.startsWith('/api/balance/')) {
             const address = pathname.split('/').pop();
             const balance = getBalance(address);
-            sendJSON(res, { balance });
+            return sendJSON(res, { balance });
         }
-        else if (method === 'POST' && pathname === '/api/transfer') {
+        
+        if (method === 'POST' && pathname === '/api/transfer') {
             const body = await parseBody(req);
             const { from, to, amount, privateKey } = body;
             
             if (!data.wallets[from]) {
-                return sendJSON(res, { success: false, error: 'Wallet not found' });
+                return sendJSON(res, { success: false, error: 'Wallet not found' }, 404);
             }
             
             const publicKey = crypto.createHash('sha256').update(privateKey).digest('hex');
             if (publicKey !== data.wallets[from].publicKey) {
-                return sendJSON(res, { success: false, error: 'Invalid private key' });
+                return sendJSON(res, { success: false, error: 'Invalid private key' }, 401);
             }
             
             const balance = getBalance(from);
             if (balance < amount) {
-                return sendJSON(res, { success: false, error: 'Insufficient balance' });
+                return sendJSON(res, { success: false, error: 'Insufficient balance' }, 400);
             }
             
             data.wallets[from].balance -= amount;
@@ -126,45 +175,44 @@ const server = http.createServer(async (req, res) => {
             data.transactions.push(transaction);
             saveData();
             
-            sendJSON(res, { success: true, transaction });
+            return sendJSON(res, { success: true, transaction });
         }
-        else if (method === 'POST' && pathname === '/api/mine/start') {
+        
+        if (method === 'POST' && pathname === '/api/mine/start') {
             const body = await parseBody(req);
             const address = body.address;
             if (!data.wallets[address]) {
-                return sendJSON(res, { success: false, error: 'Wallet not found' });
+                return sendJSON(res, { success: false, error: 'Wallet not found' }, 404);
             }
-            sendJSON(res, { success: true, message: 'Mining started' });
+            return sendJSON(res, { success: true, message: 'Mining started' });
         }
-        else if (method === 'POST' && pathname === '/api/mine/submit') {
+        
+        if (method === 'POST' && pathname === '/api/mine/submit') {
             const body = await parseBody(req);
             const { address, workType, proof } = body;
             
             if (!data.wallets[address]) {
-                return sendJSON(res, { success: false, error: 'Wallet not found' });
+                return sendJSON(res, { success: false, error: 'Wallet not found' }, 404);
             }
             
             let reward = 0;
             let logMessage = '';
             
             if (workType === 'transaction_validation') {
-                const validProof = proof.validated > 0 && proof.total > 0;
-                if (validProof) {
+                if (proof.validated > 0 && proof.total > 0) {
                     reward = Math.floor(proof.validated * 0.5);
-                    logMessage = 'Validated ' + proof.validated + '/' + proof.total + ' transactions';
+                    logMessage = `Validated ${proof.validated}/${proof.total} transactions`;
                 }
             } else if (workType === 'network_check') {
-                const validProof = proof.checks > 0;
-                if (validProof) {
+                if (proof.checks > 0) {
                     reward = Math.floor(proof.checks * 0.3);
                     data.networkChecks += proof.checks;
-                    logMessage = 'Performed ' + proof.checks + ' network checks';
+                    logMessage = `Performed ${proof.checks} network checks`;
                 }
             } else if (workType === 'block_verification') {
-                const validProof = proof.blocks > 0;
-                if (validProof) {
+                if (proof.blocks > 0) {
                     reward = Math.floor(proof.blocks * 1.0);
-                    logMessage = 'Verified ' + proof.blocks + ' blocks';
+                    logMessage = `Verified ${proof.blocks} blocks`;
                 }
             }
             
@@ -183,15 +231,16 @@ const server = http.createServer(async (req, res) => {
                 saveData();
             }
             
-            sendJSON(res, { 
+            return sendJSON(res, { 
                 success: true, 
                 reward, 
                 log: logMessage || 'Work submitted',
                 newBalance: data.wallets[address].balance
             });
         }
-        else if (method === 'GET' && pathname === '/api/network/stats') {
-            sendJSON(res, {
+        
+        if (method === 'GET' && pathname === '/api/network/stats') {
+            return sendJSON(res, {
                 totalWallets: Object.keys(data.wallets).length,
                 totalTransactions: data.transactions.length,
                 totalBlocks: data.blocks.length,
@@ -199,16 +248,17 @@ const server = http.createServer(async (req, res) => {
                 lastBlock: data.blocks[data.blocks.length - 1] || null
             });
         }
-        else {
-            res.writeHead(404);
-            res.end('Not found');
-        }
+        
+        res.writeHead(404);
+        res.end('Not found');
+        
     } catch (e) {
+        console.error(e);
         res.writeHead(500);
-        res.end('Error: ' + e.message);
+        res.end('Internal Server Error');
     }
 });
 
 server.listen(PORT, () => {
-    console.log('Ring server running on port ' + PORT);
+    console.log(`Ring server running on port ${PORT}`);
 });
