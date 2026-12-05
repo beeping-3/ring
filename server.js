@@ -28,6 +28,8 @@ const RATE_WINDOW = 60000;
 const RATE = { auth: 20, write: 60, audit: 30 };
 const MINUTES_HISTORY = 60;
 const MEMO_MAX = 4096;
+const FEE_PERCENT = 3;
+const MIN_TRANSFER = 0.01;
 
 function normalize(url) {
     try {
@@ -167,6 +169,7 @@ async function syncWithPeers() {
                     const t = remote.txs[id];
                     if (t.from !== null && !data.users[t.from]) continue;
                     if (!data.users[t.to]) continue;
+                    if (t.from !== null && t.from !== t.to && balance(t.from) < t.amount) continue;
                     const tx = { id: t.id, from: t.from, to: t.to, amount: t.amount, ts: t.ts };
                     if (t.reason) tx.reason = t.reason;
                     if (t.memoEnc && typeof t.memoEnc === 'string' && t.memoEnc.length <= MEMO_MAX) tx.memoEnc = t.memoEnc;
@@ -299,10 +302,12 @@ const server = http.createServer(async (req, res) => {
             const from = now - WINDOW;
             let totalEmitted = 0;
             let totalTx = 0;
+            let totalFees = 0;
             for (const id in data.txs) {
                 totalTx++;
                 const t = data.txs[id];
                 if (t.from === null) totalEmitted += t.amount;
+                if (t.reason === 'fee') totalFees += t.amount;
             }
             const auditors = {};
             let relaysThisMinute = 0;
@@ -320,13 +325,16 @@ const server = http.createServer(async (req, res) => {
                 totalUsers: Object.keys(data.users).length,
                 totalTx,
                 totalEmitted: round(totalEmitted),
+                totalFees: round(totalFees),
                 auditorsNow,
                 relaysThisMinute,
                 minutePool: MINUTE_POOL,
                 carry: round(carry),
                 nextPool,
                 dailyBudget: DAILY_BUDGET,
-                minAuditsPerMinute: MIN_AUDITS_PER_MINUTE
+                minAuditsPerMinute: MIN_AUDITS_PER_MINUTE,
+                feePercent: FEE_PERCENT,
+                minTransfer: MIN_TRANSFER
             });
         }
 
@@ -424,17 +432,25 @@ const server = http.createServer(async (req, res) => {
             const { username, password, to, amount, memoEnc } = await body(req);
             if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
             if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) return send(res, { success: false, error: 'bad amount' }, 400);
+            if (amount < MIN_TRANSFER) return send(res, { success: false, error: 'amount too small, min ' + MIN_TRANSFER }, 400);
             if (!data.users[to]) return send(res, { success: false, error: 'recipient not found' }, 404);
-            if (balance(username) < amount) return send(res, { success: false, error: 'insufficient funds' }, 400);
+            if (to === username) return send(res, { success: false, error: 'cannot send to self' }, 400);
+            const fee = round(amount * FEE_PERCENT / 100);
+            const total = round(amount + fee);
+            if (balance(username) < total) return send(res, { success: false, error: 'insufficient funds (need ' + total + ' incl. ' + FEE_PERCENT + '% fee)' }, 400);
             let cleanMemo = null;
             if (memoEnc !== undefined && memoEnc !== null && memoEnc !== '') {
                 if (typeof memoEnc !== 'string' || memoEnc.length > MEMO_MAX) return send(res, { success: false, error: 'bad memo' }, 400);
                 cleanMemo = memoEnc;
             }
             const tx = addTx(username, to, amount, null, cleanMemo);
+            const feeTx = addTx(username, null, fee, 'fee');
             persist();
-            announce([{ type: 'tx.transfer', id: tx.id, from: tx.from, to: tx.to, amount: tx.amount, ts: tx.ts, memoEnc: tx.memoEnc }], SELF);
-            return send(res, { success: true, tx: { id: tx.id, from: tx.from, to: tx.to, amount: tx.amount, ts: tx.ts, memoEnc: tx.memoEnc } });
+            announce([
+                { type: 'tx.transfer', id: tx.id, from: tx.from, to: tx.to, amount: tx.amount, ts: tx.ts, memoEnc: tx.memoEnc },
+                { type: 'tx.transfer', id: feeTx.id, from: feeTx.from, to: null, amount: feeTx.amount, ts: feeTx.ts, reason: 'fee' }
+            ], SELF);
+            return send(res, { success: true, tx: { id: tx.id, from: tx.from, to: tx.to, amount: tx.amount, ts: tx.ts, memoEnc: tx.memoEnc }, fee: { id: feeTx.id, amount: feeTx.amount } });
         }
 
         if (req.method === 'POST' && p === '/api/history') {
@@ -481,9 +497,11 @@ const server = http.createServer(async (req, res) => {
                     merged++;
                 } else if (e.type === 'tx.transfer') {
                     if (data.txs[e.id]) continue;
-                    if (!data.users[e.to]) continue;
                     if (e.from !== null && !data.users[e.from]) continue;
+                    if (e.to !== null && !data.users[e.to]) continue;
+                    if (e.from !== null && balance(e.from) < e.amount) continue;
                     const tx = { id: e.id, from: e.from, to: e.to, amount: e.amount, ts: e.ts };
+                    if (e.reason) tx.reason = e.reason;
                     if (e.memoEnc && typeof e.memoEnc === 'string' && e.memoEnc.length <= MEMO_MAX) tx.memoEnc = e.memoEnc;
                     data.txs[e.id] = tx;
                     merged++;
@@ -531,7 +549,9 @@ const server = http.createServer(async (req, res) => {
                 minAuditsPerMinute: MIN_AUDITS_PER_MINUTE,
                 carry: data.carry || 0,
                 activeAuditors: auditors.size,
-                checksum: checksum()
+                checksum: checksum(),
+                feePercent: FEE_PERCENT,
+                minTransfer: MIN_TRANSFER
             });
         }
 
@@ -545,6 +565,6 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-    console.log(`RING node on ${PORT}, self: ${SELF}, peers: ${livePeers().length}, daily budget: ${DAILY_BUDGET}, minute pool: ${MINUTE_POOL.toFixed(8)}, carry: ${(data.carry || 0).toFixed(8)}`);
+    console.log(`RING node on ${PORT}, self: ${SELF}, peers: ${livePeers().length}, daily budget: ${DAILY_BUDGET}, minute pool: ${MINUTE_POOL.toFixed(8)}, carry: ${(data.carry || 0).toFixed(8)}, fee: ${FEE_PERCENT}%, min transfer: ${MIN_TRANSFER}`);
     syncWithPeers();
 });
