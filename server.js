@@ -1,358 +1,311 @@
+const crypto = require('crypto');
+const WebSocket = require('ws');
 const http = require('http');
 const fs = require('fs');
-const crypto = require('crypto');
+const path = require('path');
 
-const PORT = parseInt(process.argv[2] || '3001');
-const PEERS = process.argv.slice(3).filter(a => a.includes(':'));
-const DATA_FILE = './data-' + PORT + '.json';
-const MAX_BODY = 64 * 1024 * 1024;
-const ADMIN_KEY = process.env.RING3_ADMIN || 'ring3-admin-change-me';
-
-function sha256(data) {
-  return crypto.createHash('sha256').update(data).digest('hex');
-}
-
-function randomSecret() {
-  return crypto.randomBytes(32).toString('hex');
-}
-
-let coins = new Map();
-let tasks = new Map();
-let pending = new Set();
-
-function load() {
-  if (!fs.existsSync(DATA_FILE)) return;
-  try {
-    const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-    for (const c of d.coins || []) coins.set(c.hash, c);
-    for (const t of d.tasks || []) tasks.set(t.id, t);
-    console.log('Loaded ' + coins.size + ' coins, ' + tasks.size + ' tasks');
-  } catch (e) {
-    console.log('Load error: ' + e.message);
-  }
-}
-
-function save() {
-  const tmp = DATA_FILE + '.tmp';
-  const data = {
-    coins: Array.from(coins.values()),
-    tasks: Array.from(tasks.values())
-  };
-  fs.writeFileSync(tmp, JSON.stringify(data));
-  fs.renameSync(tmp, DATA_FILE);
-}
-
-function reply(res, code, obj) {
-  const body = JSON.stringify(obj);
-  res.writeHead(code, {
-    'Content-Type': 'application/json',
-    'Content-Length': Buffer.byteLength(body),
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type'
-  });
-  res.end(body);
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-    req.on('data', c => {
-      size += c.length;
-      if (size > MAX_BODY) { reject(new Error('too large')); req.destroy(); return; }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-      catch (e) { reject(e); }
-    });
-    req.on('error', reject);
-  });
-}
-
-function replicate(pathStr, body) {
-  for (const p of PEERS) {
-    try {
-      const u = new URL('http://' + p + pathStr);
-      const data = JSON.stringify(body);
-      const req = http.request({
-        hostname: u.hostname,
-        port: u.port || 80,
-        path: u.pathname,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(data)
-        },
-        timeout: 5000
-      }, res => { res.resume(); });
-      req.on('error', () => {});
-      req.on('timeout', () => { req.destroy(); });
-      req.write(data);
-      req.end();
-    } catch (e) {}
-  }
-}
-
-function mintCoin(hash, amount) {
-  if (typeof hash !== 'string' || hash.length !== 64) return { ok: false, reason: 'bad hash' };
-  if (!Number.isInteger(amount) || amount <= 0) return { ok: false, reason: 'bad amount' };
-  if (coins.has(hash)) return { ok: false, reason: 'exists' };
-  coins.set(hash, { hash, amount });
-  return { ok: true };
-}
-
-function spendCoin(secret, outputs) {
-  if (typeof secret !== 'string' || secret.length !== 64) return { ok: false, reason: 'bad secret' };
-  if (!Array.isArray(outputs) || outputs.length === 0) return { ok: false, reason: 'bad outputs' };
-  const oldHash = sha256(secret);
-  if (!coins.has(oldHash)) return { ok: false, reason: 'unknown' };
-  if (pending.has(oldHash)) return { ok: false, reason: 'pending' };
-  const coin = coins.get(oldHash);
-  let total = 0;
-  const seen = new Set();
-  for (const o of outputs) {
-    if (typeof o.hash !== 'string' || o.hash.length !== 64) return { ok: false, reason: 'bad out hash' };
-    if (!Number.isInteger(o.amount) || o.amount <= 0) return { ok: false, reason: 'bad out amount' };
-    if (seen.has(o.hash)) return { ok: false, reason: 'dup out' };
-    if (coins.has(o.hash)) return { ok: false, reason: 'out exists' };
-    seen.add(o.hash);
-    total += o.amount;
-  }
-  if (total !== coin.amount) return { ok: false, reason: 'sum mismatch' };
-  pending.add(oldHash);
-  try {
-    coins.delete(oldHash);
-    for (const o of outputs) coins.set(o.hash, { hash: o.hash, amount: o.amount });
-    save();
-    return { ok: true };
-  } finally {
-    pending.delete(oldHash);
-  }
-}
-
-function createTask(body) {
-  const id = sha256(body.encrypted + ':' + body.expectedHash + ':' + Date.now());
-  if (tasks.has(id)) return { ok: false, reason: 'dup task' };
-  if (!Number.isInteger(body.reward) || body.reward <= 0) return { ok: false, reason: 'bad reward' };
-  if (typeof body.encrypted !== 'string' || body.encrypted.length === 0) return { ok: false, reason: 'bad encrypted' };
-  if (typeof body.expectedHash !== 'string' || body.expectedHash.length !== 64) return { ok: false, reason: 'bad expectedHash' };
-  if (typeof body.key !== 'string' || body.key.length !== 64) return { ok: false, reason: 'bad key' };
-  if (typeof body.secret !== 'string' || body.secret.length !== 64) return { ok: false, reason: 'bad secret' };
-  const oldHash = sha256(body.secret);
-  if (!coins.has(oldHash)) return { ok: false, reason: 'unknown coin' };
-  const coin = coins.get(oldHash);
-  if (coin.amount < body.reward) return { ok: false, reason: 'insufficient' };
-  if (pending.has(oldHash)) return { ok: false, reason: 'pending' };
-  pending.add(oldHash);
-  try {
-    coins.delete(oldHash);
-    const change = coin.amount - body.reward;
-    let changeSecret = null;
-    if (change > 0) {
-      changeSecret = randomSecret();
-      const changeHash = sha256(changeSecret);
-      coins.set(changeHash, { hash: changeHash, amount: change });
-    }
-    const task = {
-      id,
-      encrypted: body.encrypted,
-      key: body.key,
-      expectedHash: body.expectedHash,
-      reward: body.reward,
-      status: 'open',
-      createdAt: Date.now(),
-      claimedBy: null,
-      result: null
-    };
-    tasks.set(id, task);
-    save();
-    return { ok: true, taskId: id, changeSecret, changeAmount: change };
-  } finally {
-    pending.delete(oldHash);
-  }
-}
-
-function claimTask(id, minerId) {
-  const t = tasks.get(id);
-  if (!t) return { ok: false, reason: 'not found' };
-  if (t.status !== 'open') return { ok: false, reason: 'not open' };
-  t.status = 'claimed';
-  t.claimedBy = minerId;
-  t.claimedAt = Date.now();
-  save();
-  return { ok: true, task: t };
-}
-
-function submitTask(id, resultHash) {
-  const t = tasks.get(id);
-  if (!t) return { ok: false, reason: 'not found' };
-  if (t.status !== 'claimed') return { ok: false, reason: 'not claimed' };
-  if (typeof resultHash !== 'string' || resultHash.length !== 64) return { ok: false, reason: 'bad result' };
-  if (resultHash !== t.expectedHash) return { ok: false, reason: 'hash mismatch' };
-  t.status = 'done';
-  t.result = resultHash;
-  t.doneAt = Date.now();
-  const minerSecret = randomSecret();
-  const minerHash = sha256(minerSecret);
-  coins.set(minerHash, { hash: minerHash, amount: t.reward });
-  save();
-  return { ok: true, reward: t.reward, minerSecret };
-}
-
-const server = http.createServer(async (req, res) => {
-  try {
-    if (req.method === 'OPTIONS') {
-      res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type'
-      });
-      return res.end();
-    }
-
-    if (req.method === 'GET' && req.url === '/state') {
-      return reply(res, 200, {
-        coins: Array.from(coins.values()),
-        tasks: Array.from(tasks.values()).filter(t => t.status === 'open')
-      });
-    }
-
-    if (req.method === 'GET' && req.url === '/ping') {
-      return reply(res, 200, { ok: true, port: PORT, peers: PEERS });
-    }
-
-    if (req.method === 'GET' && req.url === '/tasks') {
-      return reply(res, 200, { tasks: Array.from(tasks.values()).filter(t => t.status === 'open') });
-    }
-
-    if (req.method === 'POST' && req.url === '/issue') {
-      const body = await readBody(req);
-      if (body.admin !== ADMIN_KEY) return reply(res, 403, { ok: false, reason: 'forbidden' });
-      if (typeof body.secret !== 'string' || body.secret.length !== 64) return reply(res, 400, { ok: false, reason: 'bad secret' });
-      const h = sha256(body.secret);
-      const result = mintCoin(h, body.amount);
-      if (result.ok) {
-        save();
-        replicate('/replicate-mint', { hash: h, amount: body.amount });
-      }
-      return reply(res, result.ok ? 200 : 400, result);
-    }
-
-    if (req.method === 'POST' && req.url === '/spend') {
-      const body = await readBody(req);
-      const result = spendCoin(body.secret, body.outputs);
-      if (result.ok) {
-        replicate('/replicate-spend', { oldHash: sha256(body.secret), outputs: body.outputs });
-      }
-      return reply(res, result.ok ? 200 : 400, result);
-    }
-
-    if (req.method === 'POST' && req.url === '/task') {
-      const body = await readBody(req);
-      const result = createTask(body);
-      if (result.ok) {
-        const t = tasks.get(result.taskId);
-        replicate('/replicate-task', t);
-      }
-      return reply(res, result.ok ? 200 : 400, result);
-    }
-
-    if (req.method === 'POST' && req.url.startsWith('/claim/')) {
-      const id = req.url.slice('/claim/'.length);
-      const body = await readBody(req);
-      const result = claimTask(id, body.minerId || 'anon');
-      if (result.ok) {
-        replicate('/replicate-claim', { id, minerId: body.minerId || 'anon' });
-      }
-      return reply(res, result.ok ? 200 : 400, result);
-    }
-
-    if (req.method === 'POST' && req.url.startsWith('/submit/')) {
-      const id = req.url.slice('/submit/'.length);
-      const body = await readBody(req);
-      const result = submitTask(id, body.resultHash);
-      if (result.ok) {
-        replicate('/replicate-submit', { id, resultHash: body.resultHash, minerSecret: result.minerSecret, reward: result.reward });
-      }
-      return reply(res, result.ok ? 200 : 400, result);
-    }
-
-    if (req.method === 'POST' && req.url === '/replicate-mint') {
-      const body = await readBody(req);
-      mintCoin(body.hash, body.amount);
-      save();
-      return reply(res, 200, { ok: true });
-    }
-
-    if (req.method === 'POST' && req.url === '/replicate-spend') {
-      const body = await readBody(req);
-      if (coins.has(body.oldHash) && !pending.has(body.oldHash)) {
-        pending.add(body.oldHash);
-        try {
-          coins.delete(body.oldHash);
-          for (const o of body.outputs) coins.set(o.hash, { hash: o.hash, amount: o.amount });
-          save();
-        } finally {
-          pending.delete(body.oldHash);
+class RingNode {
+    constructor(port = 3001) {
+        this.port = port;
+        this.peers = new Set();
+        this.blocks = [];
+        this.transactions = [];
+        this.wallets = new Map();
+        this.difficulty = 2;
+        this.miningReward = 1.0;
+        this.dataDir = path.join(__dirname, 'data');
+        
+        if (!fs.existsSync(this.dataDir)) {
+            fs.mkdirSync(this.dataDir);
         }
-      }
-      return reply(res, 200, { ok: true });
+        
+        this.loadState();
+        this.createGenesisBlock();
+        this.startServer();
+        this.startAutoSave();
     }
-
-    if (req.method === 'POST' && req.url === '/replicate-task') {
-      const body = await readBody(req);
-      if (!tasks.has(body.id)) { tasks.set(body.id, body); save(); }
-      return reply(res, 200, { ok: true });
+    
+    loadState() {
+        try {
+            const stateFile = path.join(this.dataDir, 'state.json');
+            if (fs.existsSync(stateFile)) {
+                const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+                this.blocks = state.blocks || [];
+                this.transactions = state.transactions || [];
+                console.log(`State loaded: ${this.blocks.length} blocks`);
+            }
+        } catch (e) {
+            console.error('Failed to load state:', e.message);
+        }
     }
-
-    if (req.method === 'POST' && req.url === '/replicate-claim') {
-      const body = await readBody(req);
-      const t = tasks.get(body.id);
-      if (t && t.status === 'open') {
-        t.status = 'claimed';
-        t.claimedBy = body.minerId;
-        t.claimedAt = Date.now();
-        save();
-      }
-      return reply(res, 200, { ok: true });
+    
+    saveState() {
+        try {
+            const stateFile = path.join(this.dataDir, 'state.json');
+            const state = {
+                blocks: this.blocks,
+                transactions: this.transactions,
+                timestamp: Date.now()
+            };
+            fs.writeFileSync(stateFile, JSON.stringify(state));
+        } catch (e) {
+            console.error('Failed to save state:', e.message);
+        }
     }
-
-    if (req.method === 'POST' && req.url === '/replicate-submit') {
-      const body = await readBody(req);
-      const t = tasks.get(body.id);
-      if (t && t.status !== 'done') {
-        t.status = 'done';
-        t.result = body.resultHash;
-        t.doneAt = Date.now();
-        const minerHash = sha256(body.minerSecret);
-        coins.set(minerHash, { hash: minerHash, amount: body.reward });
-        save();
-      }
-      return reply(res, 200, { ok: true });
+    
+    startAutoSave() {
+        setInterval(() => {
+            this.saveState();
+        }, 30000);
     }
+    
+    createGenesisBlock() {
+        if (this.blocks.length === 0) {
+            const genesisBlock = {
+                index: 0,
+                timestamp: Date.now(),
+                transactions: [],
+                previousHash: '0'.repeat(64),
+                hash: this.calculateHash(0, Date.now(), [], '0'.repeat(64)),
+                nonce: 0
+            };
+            this.blocks.push(genesisBlock);
+            this.saveState();
+        }
+    }
+    
+    calculateHash(index, timestamp, transactions, previousHash, nonce = 0) {
+        const data = index + timestamp + JSON.stringify(transactions) + previousHash + nonce;
+        return crypto.createHash('sha256').update(data).digest('hex');
+    }
+    
+    startServer() {
+        const wss = new WebSocket.Server({ port: this.port });
+        
+        wss.on('connection', (ws) => {
+            console.log('New peer connected');
+            this.peers.add(ws);
+            
+            ws.on('message', (message) => {
+                const data = JSON.parse(message);
+                this.handleMessage(data, ws);
+            });
+            
+            ws.on('close', () => {
+                this.peers.delete(ws);
+            });
+            
+            this.sendBlockchain(ws);
+        });
+        
+        console.log(`Ring node started on port ${this.port}`);
+    }
+    
+    handleMessage(data, ws) {
+        switch (data.type) {
+            case 'BLOCKCHAIN':
+                this.receiveBlockchain(data.blocks);
+                break;
+            case 'TRANSACTION':
+                this.receiveTransaction(data.transaction);
+                break;
+            case 'MINING_TASK_REQUEST':
+                this.sendMiningTask(ws, data.address);
+                break;
+            case 'MINING_RESULT':
+                this.handleMiningResult(data.result, ws);
+                break;
+        }
+    }
+    
+    sendBlockchain(ws) {
+        ws.send(JSON.stringify({
+            type: 'BLOCKCHAIN',
+            blocks: this.blocks
+        }));
+    }
+    
+    receiveBlockchain(blocks) {
+        if (blocks.length > this.blocks.length) {
+            this.blocks = blocks;
+            this.saveState();
+            console.log(`Blockchain updated: ${blocks.length} blocks`);
+        }
+    }
+    
+    receiveTransaction(transaction) {
+        if (this.isValidTransaction(transaction)) {
+            this.transactions.push(transaction);
+            this.broadcast({
+                type: 'TRANSACTION',
+                transaction: transaction
+            });
+            console.log(`Transaction received: ${transaction.from} -> ${transaction.to}: ${transaction.amount} RING`);
+        }
+    }
+    
+    isValidTransaction(transaction) {
+        if (!transaction.from || !transaction.to || !transaction.amount) return false;
+        if (transaction.amount <= 0) return false;
+        
+        const senderBalance = this.getBalance(transaction.from);
+        return senderBalance >= transaction.amount;
+    }
+    
+    getBalance(address) {
+        let balance = 0;
+        
+        this.blocks.forEach(block => {
+            block.transactions.forEach(tx => {
+                if (tx.to === address) balance += tx.amount;
+                if (tx.from === address) balance -= tx.amount;
+            });
+        });
+        
+        this.transactions.forEach(tx => {
+            if (tx.to === address) balance += tx.amount;
+            if (tx.from === address) balance -= tx.amount;
+        });
+        
+        return Math.max(0, balance);
+    }
+    
+    sendMiningTask(ws, minerAddress) {
+        if (this.transactions.length === 0) return;
+        
+        const task = {
+            blockIndex: this.blocks.length,
+            timestamp: Date.now(),
+            transactions: [...this.transactions],
+            previousHash: this.blocks[this.blocks.length - 1].hash
+        };
+        
+        ws.send(JSON.stringify({
+            type: 'MINING_TASK',
+            task: task
+        }));
+    }
+    
+    handleMiningResult(result, ws) {
+        if (result && result.hash) {
+            const rewardTx = {
+                from: 'SYSTEM',
+                to: result.minerAddress,
+                amount: result.reward,
+                timestamp: Date.now(),
+                id: crypto.randomBytes(16).toString('hex')
+            };
+            
+            this.transactions.push(rewardTx);
+            
+            const newBlock = {
+                index: this.blocks.length,
+                timestamp: Date.now(),
+                transactions: [...this.transactions],
+                previousHash: this.blocks[this.blocks.length - 1].hash,
+                hash: result.hash,
+                nonce: result.nonce
+            };
+            
+            this.blocks.push(newBlock);
+            this.transactions = [];
+            this.saveState();
+            
+            this.broadcast({
+                type: 'BLOCKCHAIN',
+                blocks: this.blocks
+            });
+            
+            console.log(`New block mined: #${newBlock.index}`);
+        }
+    }
+    
+    broadcast(message) {
+        const data = JSON.stringify(message);
+        this.peers.forEach(peer => {
+            if (peer.readyState === WebSocket.OPEN) {
+                peer.send(data);
+            }
+        });
+    }
+    
+    createTransaction(from, to, amount) {
+        const transaction = {
+            from,
+            to,
+            amount: parseFloat(amount),
+            timestamp: Date.now(),
+            id: crypto.randomBytes(16).toString('hex')
+        };
+        
+        this.receiveTransaction(transaction);
+        return transaction;
+    }
+    
+    generateWallet() {
+        const privateKey = crypto.randomBytes(32).toString('hex');
+        const publicKey = crypto.createHash('sha256').update(privateKey).digest('hex');
+        const address = 'RING' + publicKey.substring(0, 32);
+        
+        this.wallets.set(address, { privateKey, publicKey });
+        
+        return { address, privateKey, publicKey };
+    }
+    
+    getStatus() {
+        return {
+            port: this.port,
+            peers: this.peers.size,
+            blocks: this.blocks.length,
+            pendingTransactions: this.transactions.length,
+            difficulty: this.difficulty
+        };
+    }
+}
 
-    reply(res, 404, { error: 'not found' });
-  } catch (e) {
-    reply(res, 500, { error: e.message });
-  }
+const node = new RingNode(parseInt(process.argv[2]) || 3001);
+
+const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    
+    if (req.url === '/status' && req.method === 'GET') {
+        res.end(JSON.stringify(node.getStatus()));
+    } else if (req.url === '/wallet' && req.method === 'POST') {
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => {
+            const wallet = node.generateWallet();
+            res.end(JSON.stringify(wallet));
+        });
+    } else if (req.url === '/balance' && req.method === 'GET') {
+        const url = new URL(req.url, `http://localhost:${node.port}`);
+        const address = url.searchParams.get('address');
+        if (address) {
+            const balance = node.getBalance(address);
+            res.end(JSON.stringify({ address, balance }));
+        } else {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ error: 'Address parameter required' }));
+        }
+    } else if (req.url === '/send' && req.method === 'POST') {
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => {
+            const { from, to, amount } = JSON.parse(body);
+            if (from && to && amount) {
+                const tx = node.createTransaction(from, to, amount);
+                res.end(JSON.stringify({ success: true, transaction: tx }));
+            } else {
+                res.statusCode = 400;
+                res.end(JSON.stringify({ error: 'From, to, and amount required' }));
+            }
+        });
+    } else {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: 'Not found' }));
+    }
 });
 
-load();
-
-if (coins.size === 0) {
-  const genesisSecret = randomSecret();
-  const genesisHash = sha256(genesisSecret);
-  coins.set(genesisHash, { hash: genesisHash, amount: 1000 });
-  save();
-  console.log('=== GENESIS ===');
-  console.log('Secret: ' + genesisSecret);
-  console.log('Amount: 1000');
-  console.log('===============');
-}
-
-server.listen(PORT, '0.0.0.0', () => {
-  console.log('Ring3 node on ' + PORT);
-  if (PEERS.length) console.log('Peers: ' + PEERS.join(', '));
+server.listen(3002, () => {
+    console.log(`API server started on port 3002`);
 });
