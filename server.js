@@ -2,12 +2,10 @@ const net = require('net');
 const fs = require('fs');
 const crypto = require('crypto');
 
-const TARGET_BLOCK_MS = 30000;
-const DIFFICULTY_WINDOW = 60;
-const REWARD_WINDOW = 100;
-const TOTAL_SUPPLY_PER_WINDOW = 3000;
-const MIN_DIFFICULTY = 3;
-const MAX_DIFFICULTY = 8;
+const BASE_REWARD = 30;
+const TX_BONUS = 1;
+const MAX_TX_BONUS = 20;
+const DIFFICULTY = 4;
 const MAX_OUTBOUND = 16;
 const MAX_MSG = 1024 * 1024;
 const PEER_TIMEOUT = 10000;
@@ -22,17 +20,12 @@ function txHash(tx) {
 }
 
 function blockHash(b) {
-  const rewardStr = Number(b.reward).toFixed(3);
   return sha256(
     b.index + b.parentHash +
     JSON.stringify(b.transactions || []) +
     b.coinbase + (b.coinbaseLock || '') +
-    rewardStr + b.difficulty + (b.timestamp || 0) + b.nonce
+    b.reward + b.difficulty + b.nonce
   );
-}
-
-function roundReward(x) {
-  return Math.round(x * 1000) / 1000;
 }
 
 class Blockchain {
@@ -40,52 +33,28 @@ class Blockchain {
     this.chain = [];
     this.mempool = [];
     this.utxo = new Map();
-    this.lockCommits = new Map();
     this.lockRegistry = new Map();
     this.createGenesis();
   }
 
-  calculateReward() {
-    if (this.chain.length < 2) return roundReward(TOTAL_SUPPLY_PER_WINDOW / 100);
-    const window = this.chain.slice(-REWARD_WINDOW);
-    if (window.length === 0) return roundReward(TOTAL_SUPPLY_PER_WINDOW / 100);
-    const miners = new Set(window.map(b => b.coinbase)).size;
-    const perBlock = TOTAL_SUPPLY_PER_WINDOW / REWARD_WINDOW;
-    const share = perBlock / Math.max(1, miners);
-    return roundReward(Math.max(0.001, share));
-  }
-
-  nextDifficulty() {
-    if (this.chain.length < 2) return MIN_DIFFICULTY;
-    const latest = this.chain[this.chain.length - 1];
-    if (this.chain.length < 10) return latest.difficulty;
-    const window = this.chain.slice(-DIFFICULTY_WINDOW);
-    if (window.length < 10) return latest.difficulty;
-    const times = window.map(b => b.timestamp || 0).filter(t => t > 0).sort((a, b) => a - b);
-    if (times.length < 10) return latest.difficulty;
-    const totalTime = times[times.length - 1] - times[0];
-    const avgTime = totalTime / (times.length - 1);
-    if (avgTime <= 0) return latest.difficulty;
-    const ratio = TARGET_BLOCK_MS / avgTime;
-    const adjustment = Math.log2(ratio) * 0.5;
-    let diff = Math.round(latest.difficulty + adjustment);
-    return Math.max(MIN_DIFFICULTY, Math.min(MAX_DIFFICULTY, diff));
+  calculateReward(txCount) {
+    return BASE_REWARD + Math.min(txCount || 0, MAX_TX_BONUS) * TX_BONUS;
   }
 
   createGenesis() {
     let nonce = 0;
     let hash = '';
-    const difficulty = MIN_DIFFICULTY;
-    const reward = roundReward(TOTAL_SUPPLY_PER_WINDOW / 100);
+    const difficulty = DIFFICULTY;
+    const reward = BASE_REWARD;
     while (!hash.startsWith('0'.repeat(difficulty))) {
-      hash = sha256('0genesis' + Number(reward).toFixed(3) + difficulty + nonce);
+      hash = sha256('0genesis' + reward + difficulty + nonce);
       nonce++;
     }
     this.chain.push({
       index: 0, hash, nonce: nonce - 1,
       parentHash: '0'.repeat(64), transactions: [],
       coinbase: null, coinbaseLock: null,
-      reward, difficulty, timestamp: Date.now()
+      reward, difficulty
     });
   }
 
@@ -99,7 +68,7 @@ class Blockchain {
   }
 
   addTx(tx) {
-    if (!tx || typeof tx.hash !== 'string') return false;
+    if (!tx || typeof tx.hash !== 'string') { console.log('addTx: bad tx'); return false; }
     if (tx.hash !== txHash(tx)) { console.log('addTx: bad tx hash'); return false; }
     if (this.mempool.some(t => t.hash === tx.hash)) { console.log('addTx: already in mempool'); return false; }
     let totalIn = 0, totalOut = 0;
@@ -116,11 +85,11 @@ class Blockchain {
       totalIn += i.amount;
     }
     for (const o of tx.outputs) {
-      if (typeof o.amount !== 'number' || o.amount <= 0) { console.log('addTx: bad output amount'); return false; }
+      if (!Number.isInteger(o.amount) || o.amount <= 0) { console.log('addTx: bad output amount'); return false; }
       if (typeof o.lock !== 'string' || o.lock.length !== 64) { console.log('addTx: bad output lock'); return false; }
       totalOut += o.amount;
     }
-    if (Math.abs(totalIn - totalOut) > 0.0001) { console.log('addTx: sum mismatch ' + totalIn + ' vs ' + totalOut); return false; }
+    if (totalIn !== totalOut) { console.log('addTx: sum mismatch ' + totalIn + ' vs ' + totalOut); return false; }
     this.mempool.push(tx);
     return true;
   }
@@ -129,8 +98,9 @@ class Blockchain {
     const latest = this.getLatest();
     if (block.parentHash !== latest.hash) { console.log('applyBlock: bad parent'); return false; }
     if (block.index !== latest.index + 1) { console.log('applyBlock: bad index'); return false; }
-    if (block.reward !== this.calculateReward()) { console.log('applyBlock: bad reward ' + block.reward + ' vs ' + this.calculateReward()); return false; }
-    if (block.difficulty !== this.nextDifficulty()) { console.log('applyBlock: bad difficulty ' + block.difficulty + ' vs ' + this.nextDifficulty()); return false; }
+    const expectedReward = this.calculateReward((block.transactions || []).length);
+    if (block.reward !== expectedReward) { console.log('applyBlock: bad reward ' + block.reward + ' vs ' + expectedReward); return false; }
+    if (block.difficulty !== DIFFICULTY) { console.log('applyBlock: bad difficulty'); return false; }
     if (blockHash(block) !== block.hash) { console.log('applyBlock: bad hash'); return false; }
     if (!block.hash.startsWith('0'.repeat(block.difficulty))) { console.log('applyBlock: bad pow'); return false; }
 
@@ -153,10 +123,10 @@ class Blockchain {
         totalIn += i.amount;
       }
       for (const o of tx.outputs) {
-        if (typeof o.amount !== 'number' || o.amount <= 0) return false;
+        if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
         totalOut += o.amount;
       }
-      if (Math.abs(totalIn - totalOut) > 0.0001) return false;
+      if (totalIn !== totalOut) return false;
     }
 
     this.chain.push(block);
@@ -182,7 +152,6 @@ class Blockchain {
     if (g.index !== 0 || g.parentHash !== '0'.repeat(64)) return false;
     if (!g.hash.startsWith('0'.repeat(g.difficulty))) return false;
     const tmpUtxo = new Map();
-    const tmpWindow = [];
     for (let i = 1; i < chain.length; i++) {
       const b = chain[i];
       const prev = chain[i - 1];
@@ -190,10 +159,7 @@ class Blockchain {
       if (b.parentHash !== prev.hash) return false;
       if (blockHash(b) !== b.hash) return false;
       if (!b.hash.startsWith('0'.repeat(b.difficulty))) return false;
-      tmpWindow.push(b);
-      const recent = tmpWindow.slice(-REWARD_WINDOW);
-      const miners = new Set(recent.map(x => x.coinbase)).size;
-      const expectedReward = roundReward(Math.max(0.001, (TOTAL_SUPPLY_PER_WINDOW / REWARD_WINDOW) / Math.max(1, miners)));
+      const expectedReward = this.calculateReward((b.transactions || []).length);
       if (b.reward !== expectedReward) return false;
       const used = new Set();
       for (const tx of b.transactions || []) {
@@ -209,10 +175,10 @@ class Blockchain {
           totalIn += inp.amount;
         }
         for (const o of tx.outputs) {
-          if (typeof o.amount !== 'number' || o.amount <= 0) return false;
+          if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
           totalOut += o.amount;
         }
-        if (Math.abs(totalIn - totalOut) > 0.0001) return false;
+        if (totalIn !== totalOut) return false;
       }
       for (const tx of b.transactions || []) {
         for (const inp of tx.inputs) tmpUtxo.delete(inp.txHash + ':' + inp.index);
@@ -274,7 +240,7 @@ class Blockchain {
   balance(address) {
     let b = 0;
     for (const [, v] of this.utxo) if (v.address === address) b += v.amount;
-    return Math.round(b * 1000) / 1000;
+    return b;
   }
 }
 
@@ -320,9 +286,8 @@ function miningStartPayload() {
   return {
     type: 'MINING_START',
     lastIndex: l.index, lastHash: l.hash,
-    reward: bc.calculateReward(),
-    difficulty: bc.nextDifficulty(),
-    timestamp: Date.now()
+    reward: BASE_REWARD,
+    difficulty: DIFFICULTY
   };
 }
 
@@ -358,41 +323,17 @@ function handle(socket, msg) {
     case 'QUERY_BALANCE':
       send(socket, { type: 'BALANCE', balance: bc.balance(msg.address) });
       break;
-    case 'COMMIT_LOCK':
-      if (typeof msg.commitment !== 'string' || msg.commitment.length !== 64) {
-        send(socket, { type: 'ERR', reason: 'bad commitment' }); break;
+    case 'REGISTER_LOCK':
+      if (typeof msg.lock !== 'string' || msg.lock.length !== 64) {
+        send(socket, { type: 'ERR', reason: 'bad lock' }); break;
       }
       if (typeof msg.address !== 'string' || !msg.address) {
         send(socket, { type: 'ERR', reason: 'bad address' }); break;
       }
-      if (bc.lockCommits.has(msg.address) && bc.lockCommits.get(msg.address).commitment !== msg.commitment) {
-        send(socket, { type: 'ERR', reason: 'already committed' }); break;
-      }
-      bc.lockCommits.set(msg.address, { commitment: msg.commitment });
-      send(socket, { type: 'COMMIT_OK', address: msg.address });
-      break;
-    case 'REVEAL_LOCK':
-      if (typeof msg.address !== 'string' || !msg.address) {
-        send(socket, { type: 'ERR', reason: 'bad address' }); break;
-      }
-      if (typeof msg.secret !== 'string' || msg.secret.length < 32) {
-        send(socket, { type: 'ERR', reason: 'bad secret' }); break;
-      }
-      if (typeof msg.salt !== 'string' || msg.salt.length < 16) {
-        send(socket, { type: 'ERR', reason: 'bad salt' }); break;
-      }
-      const commit = bc.lockCommits.get(msg.address);
-      if (!commit) { send(socket, { type: 'ERR', reason: 'no commit' }); break; }
-      const expected = sha256(msg.secret + ':' + msg.address + ':' + msg.salt);
-      if (expected !== commit.commitment) {
-        send(socket, { type: 'ERR', reason: 'bad reveal' }); break;
-      }
-      const newLock = sha256(msg.secret);
-      bc.lockRegistry.set(msg.address, newLock);
-      bc.lockCommits.delete(msg.address);
+      bc.lockRegistry.set(msg.address, msg.lock);
       save();
-      broadcast({ type: 'LOCK_REG', address: msg.address, lock: newLock }, socket);
-      send(socket, { type: 'LOCK_OK', lock: newLock });
+      broadcast({ type: 'LOCK_REG', address: msg.address, lock: msg.lock }, socket);
+      send(socket, { type: 'LOCK_OK', lock: msg.lock });
       break;
     case 'LOCK_REG':
       if (typeof msg.address === 'string' && typeof msg.lock === 'string' && msg.lock.length === 64) {
