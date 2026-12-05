@@ -1,438 +1,358 @@
-const net = require('net');
+const http = require('http');
 const fs = require('fs');
 const crypto = require('crypto');
 
-const BASE_REWARD = 30;
-const TX_BONUS = 1;
-const MAX_TX_BONUS = 20;
-const DIFFICULTY = 4;
-const MAX_OUTBOUND = 16;
-const MAX_MSG = 1024 * 1024;
-const PEER_TIMEOUT = 10000;
-const PEER_DISCOVERY_INTERVAL = 30000;
+const PORT = parseInt(process.argv[2] || '3001');
+const PEERS = process.argv.slice(3).filter(a => a.includes(':'));
+const DATA_FILE = './data-' + PORT + '.json';
+const MAX_BODY = 64 * 1024 * 1024;
+const ADMIN_KEY = process.env.RING3_ADMIN || 'ring3-admin-change-me';
 
 function sha256(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 
-function txHash(tx) {
-  return sha256(JSON.stringify({ inputs: tx.inputs, outputs: tx.outputs }));
+function randomSecret() {
+  return crypto.randomBytes(32).toString('hex');
 }
 
-function blockHash(b) {
-  return sha256(
-    b.index + b.parentHash +
-    JSON.stringify(b.transactions || []) +
-    b.coinbase + (b.coinbaseLock || '') +
-    b.reward + b.difficulty + b.nonce
-  );
-}
+let coins = new Map();
+let tasks = new Map();
+let pending = new Set();
 
-class Blockchain {
-  constructor() {
-    this.chain = [];
-    this.mempool = [];
-    this.utxo = new Map();
-    this.lockRegistry = new Map();
-    this.createGenesis();
-  }
-
-  calculateReward(txCount) {
-    return BASE_REWARD + Math.min(txCount || 0, MAX_TX_BONUS) * TX_BONUS;
-  }
-
-  createGenesis() {
-    let nonce = 0;
-    let hash = '';
-    const difficulty = DIFFICULTY;
-    const reward = BASE_REWARD;
-    while (!hash.startsWith('0'.repeat(difficulty))) {
-      hash = sha256('0genesis' + reward + difficulty + nonce);
-      nonce++;
-    }
-    this.chain.push({
-      index: 0, hash, nonce: nonce - 1,
-      parentHash: '0'.repeat(64), transactions: [],
-      coinbase: null, coinbaseLock: null,
-      reward, difficulty
-    });
-  }
-
-  getLatest() { return this.chain[this.chain.length - 1]; }
-
-  isSpentInMempool(key) {
-    for (const t of this.mempool)
-      for (const i of t.inputs)
-        if (i.txHash + ':' + i.index === key) return true;
-    return false;
-  }
-
-  addTx(tx) {
-    if (!tx || typeof tx.hash !== 'string') { console.log('addTx: bad tx'); return false; }
-    if (tx.hash !== txHash(tx)) { console.log('addTx: bad tx hash'); return false; }
-    if (this.mempool.some(t => t.hash === tx.hash)) { console.log('addTx: already in mempool'); return false; }
-    let totalIn = 0, totalOut = 0;
-    const seen = new Set();
-    for (const i of tx.inputs) {
-      const k = i.txHash + ':' + i.index;
-      if (!this.utxo.has(k)) { console.log('addTx: no utxo ' + k); return false; }
-      if (this.isSpentInMempool(k)) { console.log('addTx: spent in mempool ' + k); return false; }
-      if (seen.has(k)) { console.log('addTx: duplicate input ' + k); return false; }
-      seen.add(k);
-      const u = this.utxo.get(k);
-      if (u.amount !== i.amount) { console.log('addTx: bad amount ' + k + ' ' + u.amount + ' vs ' + i.amount); return false; }
-      if (sha256(i.secret) !== u.lock) { console.log('addTx: bad secret ' + k); return false; }
-      totalIn += i.amount;
-    }
-    for (const o of tx.outputs) {
-      if (!Number.isInteger(o.amount) || o.amount <= 0) { console.log('addTx: bad output amount'); return false; }
-      if (typeof o.lock !== 'string' || o.lock.length !== 64) { console.log('addTx: bad output lock'); return false; }
-      totalOut += o.amount;
-    }
-    if (totalIn !== totalOut) { console.log('addTx: sum mismatch ' + totalIn + ' vs ' + totalOut); return false; }
-    this.mempool.push(tx);
-    return true;
-  }
-
-  applyBlock(block) {
-    const latest = this.getLatest();
-    if (block.parentHash !== latest.hash) { console.log('applyBlock: bad parent'); return false; }
-    if (block.index !== latest.index + 1) { console.log('applyBlock: bad index'); return false; }
-    const expectedReward = this.calculateReward((block.transactions || []).length);
-    if (block.reward !== expectedReward) { console.log('applyBlock: bad reward ' + block.reward + ' vs ' + expectedReward); return false; }
-    if (block.difficulty !== DIFFICULTY) { console.log('applyBlock: bad difficulty'); return false; }
-    if (blockHash(block) !== block.hash) { console.log('applyBlock: bad hash'); return false; }
-    if (!block.hash.startsWith('0'.repeat(block.difficulty))) { console.log('applyBlock: bad pow'); return false; }
-
-    const usedInBlock = new Set();
-    const txHashes = new Set();
-    for (const tx of block.transactions || []) {
-      if (tx.hash !== txHash(tx)) return false;
-      if (txHashes.has(tx.hash)) return false;
-      txHashes.add(tx.hash);
-      let totalIn = 0, totalOut = 0;
-      for (const i of tx.inputs) {
-        const k = i.txHash + ':' + i.index;
-        if (!this.utxo.has(k)) return false;
-        if (usedInBlock.has(k)) return false;
-        if (this.isSpentInMempool(k) && !this.mempool.some(t => t.hash === tx.hash)) return false;
-        usedInBlock.add(k);
-        const u = this.utxo.get(k);
-        if (u.amount !== i.amount) return false;
-        if (sha256(i.secret) !== u.lock) return false;
-        totalIn += i.amount;
-      }
-      for (const o of tx.outputs) {
-        if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
-        totalOut += o.amount;
-      }
-      if (totalIn !== totalOut) return false;
-    }
-
-    this.chain.push(block);
-    for (const tx of block.transactions || []) {
-      for (const i of tx.inputs) this.utxo.delete(i.txHash + ':' + i.index);
-      tx.outputs.forEach((o, idx) => this.utxo.set(tx.hash + ':' + idx, {
-        address: o.address, amount: o.amount, lock: o.lock
-      }));
-    }
-    const cbLock = (block.coinbaseLock && block.coinbaseLock.length === 64)
-      ? block.coinbaseLock : sha256('cb:' + block.hash);
-    this.utxo.set('cb:' + block.hash + ':0', {
-      address: block.coinbase, amount: block.reward, lock: cbLock
-    });
-    const applied = new Set((block.transactions || []).map(t => t.hash));
-    this.mempool = this.mempool.filter(t => !applied.has(t.hash));
-    return true;
-  }
-
-  validateChain(chain) {
-    if (!Array.isArray(chain) || chain.length < 1) return false;
-    const g = chain[0];
-    if (g.index !== 0 || g.parentHash !== '0'.repeat(64)) return false;
-    if (!g.hash.startsWith('0'.repeat(g.difficulty))) return false;
-    const tmpUtxo = new Map();
-    for (let i = 1; i < chain.length; i++) {
-      const b = chain[i];
-      const prev = chain[i - 1];
-      if (b.index !== prev.index + 1) return false;
-      if (b.parentHash !== prev.hash) return false;
-      if (blockHash(b) !== b.hash) return false;
-      if (!b.hash.startsWith('0'.repeat(b.difficulty))) return false;
-      const expectedReward = this.calculateReward((b.transactions || []).length);
-      if (b.reward !== expectedReward) return false;
-      const used = new Set();
-      for (const tx of b.transactions || []) {
-        if (tx.hash !== txHash(tx)) return false;
-        let totalIn = 0, totalOut = 0;
-        for (const inp of tx.inputs) {
-          const k = inp.txHash + ':' + inp.index;
-          if (!tmpUtxo.has(k) || used.has(k)) return false;
-          used.add(k);
-          const u = tmpUtxo.get(k);
-          if (u.amount !== inp.amount) return false;
-          if (sha256(inp.secret) !== u.lock) return false;
-          totalIn += inp.amount;
-        }
-        for (const o of tx.outputs) {
-          if (!Number.isInteger(o.amount) || o.amount <= 0) return false;
-          totalOut += o.amount;
-        }
-        if (totalIn !== totalOut) return false;
-      }
-      for (const tx of b.transactions || []) {
-        for (const inp of tx.inputs) tmpUtxo.delete(inp.txHash + ':' + inp.index);
-        tx.outputs.forEach((o, idx) => tmpUtxo.set(tx.hash + ':' + idx, {
-          address: o.address, amount: o.amount, lock: o.lock
-        }));
-      }
-      const cbLock = (b.coinbaseLock && b.coinbaseLock.length === 64)
-        ? b.coinbaseLock : sha256('cb:' + b.hash);
-      tmpUtxo.set('cb:' + b.hash + ':0', {
-        address: b.coinbase, amount: b.reward, lock: cbLock
-      });
-    }
-    return true;
-  }
-
-  replaceChain(newChain) {
-    if (!Array.isArray(newChain) || newChain.length <= this.chain.length) return false;
-    if (!this.validateChain(newChain)) return false;
-    this.chain = newChain;
-    this.mempool = [];
-    this.rebuildUtxo();
-    return true;
-  }
-
-  rebuildUtxo() {
-    this.utxo = new Map();
-    for (let i = 1; i < this.chain.length; i++) {
-      const b = this.chain[i];
-      for (const tx of b.transactions || []) {
-        for (const input of tx.inputs) this.utxo.delete(input.txHash + ':' + input.index);
-        tx.outputs.forEach((o, idx) => this.utxo.set(tx.hash + ':' + idx, {
-          address: o.address, amount: o.amount, lock: o.lock
-        }));
-      }
-      const cbLock = (b.coinbaseLock && b.coinbaseLock.length === 64)
-        ? b.coinbaseLock : sha256('cb:' + b.hash);
-      this.utxo.set('cb:' + b.hash + ':0', {
-        address: b.coinbase, amount: b.reward, lock: cbLock
-      });
-    }
-  }
-
-  listUtxo(address) {
-    const out = [];
-    for (const [k, v] of this.utxo) {
-      if (v.address !== address) continue;
-      if (this.isSpentInMempool(k)) continue;
-      const sep = k.lastIndexOf(':');
-      out.push({
-        txHash: k.substring(0, sep),
-        index: parseInt(k.substring(sep + 1)),
-        amount: v.amount, lock: v.lock
-      });
-    }
-    return out;
-  }
-
-  balance(address) {
-    let b = 0;
-    for (const [, v] of this.utxo) if (v.address === address) b += v.amount;
-    return b;
-  }
-}
-
-const bc = new Blockchain();
-const PEERS = process.argv.slice(3).filter(a => a.includes(':'));
-const PORT = parseInt(process.argv[2] || '3001');
-const sockets = new Set();
-const peers = new Map();
-
-if (fs.existsSync('./data.json')) {
+function load() {
+  if (!fs.existsSync(DATA_FILE)) return;
   try {
-    const d = JSON.parse(fs.readFileSync('./data.json'));
-    if (Array.isArray(d.chain) && d.chain.length > 0 && bc.validateChain(d.chain)) {
-      bc.chain = d.chain;
-      bc.rebuildUtxo();
-      console.log('Loaded ' + bc.chain.length + ' blocks');
-    }
-  } catch (e) {}
-}
-if (fs.existsSync('./lockreg.json')) {
-  try {
-    const arr = JSON.parse(fs.readFileSync('./lockreg.json'));
-    if (Array.isArray(arr)) for (const [k, v] of arr) bc.lockRegistry.set(k, v);
-  } catch (e) {}
+    const d = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    for (const c of d.coins || []) coins.set(c.hash, c);
+    for (const t of d.tasks || []) tasks.set(t.id, t);
+    console.log('Loaded ' + coins.size + ' coins, ' + tasks.size + ' tasks');
+  } catch (e) {
+    console.log('Load error: ' + e.message);
+  }
 }
 
 function save() {
-  fs.writeFileSync('./data.json', JSON.stringify({ chain: bc.chain }));
-  fs.writeFileSync('./lockreg.json', JSON.stringify(Array.from(bc.lockRegistry.entries())));
-}
-
-function send(sock, msg) {
-  if (sock.destroyed) return;
-  try { sock.write(JSON.stringify(msg) + '\n'); } catch (e) {}
-}
-
-function broadcast(msg, except) {
-  for (const s of sockets) if (s !== except && !s.destroyed) send(s, msg);
-}
-
-function miningStartPayload() {
-  const l = bc.getLatest();
-  return {
-    type: 'MINING_START',
-    lastIndex: l.index, lastHash: l.hash,
-    reward: BASE_REWARD,
-    difficulty: DIFFICULTY
+  const tmp = DATA_FILE + '.tmp';
+  const data = {
+    coins: Array.from(coins.values()),
+    tasks: Array.from(tasks.values())
   };
+  fs.writeFileSync(tmp, JSON.stringify(data));
+  fs.renameSync(tmp, DATA_FILE);
 }
 
-function setupSocket(socket) {
-  if (sockets.has(socket)) return;
-  sockets.add(socket);
-  let buf = '';
-  socket.on('data', data => {
-    buf += data.toString();
-    if (buf.length > MAX_MSG) { socket.destroy(); return; }
-    const lines = buf.split('\n');
-    buf = lines.pop();
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try { handle(socket, JSON.parse(line)); } catch (e) {}
-    }
+function reply(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type'
   });
-  socket.on('error', () => sockets.delete(socket));
-  socket.on('close', () => sockets.delete(socket));
+  res.end(body);
 }
 
-function handle(socket, msg) {
-  if (!msg || typeof msg.type !== 'string') return;
-  switch (msg.type) {
-    case 'QUERY_CHAIN':
-      send(socket, { type: 'CHAIN', chain: bc.chain });
-      send(socket, { type: 'MEMPOOL', txs: bc.mempool });
-      send(socket, miningStartPayload());
-      break;
-    case 'QUERY_UTXO':
-      send(socket, { type: 'UTXO', utxos: bc.listUtxo(msg.address) });
-      break;
-    case 'QUERY_BALANCE':
-      send(socket, { type: 'BALANCE', balance: bc.balance(msg.address) });
-      break;
-    case 'REGISTER_LOCK':
-      if (typeof msg.lock !== 'string' || msg.lock.length !== 64) {
-        send(socket, { type: 'ERR', reason: 'bad lock' }); break;
-      }
-      if (typeof msg.address !== 'string' || !msg.address) {
-        send(socket, { type: 'ERR', reason: 'bad address' }); break;
-      }
-      bc.lockRegistry.set(msg.address, msg.lock);
-      save();
-      broadcast({ type: 'LOCK_REG', address: msg.address, lock: msg.lock }, socket);
-      send(socket, { type: 'LOCK_OK', lock: msg.lock });
-      break;
-    case 'LOCK_REG':
-      if (typeof msg.address === 'string' && typeof msg.lock === 'string' && msg.lock.length === 64) {
-        if (bc.lockRegistry.get(msg.address) !== msg.lock) {
-          bc.lockRegistry.set(msg.address, msg.lock);
-          save();
-          broadcast({ type: 'LOCK_REG', address: msg.address, lock: msg.lock }, socket);
-        }
-      }
-      break;
-    case 'QUERY_LOCK': {
-      const l = bc.lockRegistry.get(msg.address);
-      if (!l) { send(socket, { type: 'ERR', reason: 'no lock' }); break; }
-      send(socket, { type: 'LOCK', lock: l });
-      break;
-    }
-    case 'QUERY_LOCKS':
-      send(socket, { type: 'LOCKS', locks: Array.from(bc.lockRegistry.entries()) });
-      break;
-    case 'LOCKS':
-      if (Array.isArray(msg.locks)) {
-        let changed = false;
-        for (const [addr, lock] of msg.locks) {
-          if (typeof addr === 'string' && typeof lock === 'string' && lock.length === 64) {
-            if (bc.lockRegistry.get(addr) !== lock) {
-              bc.lockRegistry.set(addr, lock);
-              changed = true;
-            }
-          }
-        }
-        if (changed) save();
-      }
-      break;
-    case 'CHAIN':
-      if (bc.replaceChain(msg.chain)) {
-        save();
-        broadcast({ type: 'CHAIN', chain: bc.chain }, socket);
-        broadcast(miningStartPayload());
-        broadcast({ type: 'MEMPOOL', txs: bc.mempool }, socket);
-      }
-      break;
-    case 'QUERY_PEERS':
-      send(socket, { type: 'PEERS', peers: Array.from(peers.keys()) });
-      break;
-    case 'PEERS':
-      if (Array.isArray(msg.peers)) for (const a of msg.peers) connectPeer(a);
-      break;
-    case 'TX':
-      if (bc.addTx(msg.tx)) {
-        broadcast({ type: 'TX', tx: msg.tx }, socket);
-        send(socket, { type: 'OK' });
-      } else {
-        send(socket, { type: 'ERR', reason: 'invalid tx' });
-      }
-      break;
-    case 'BLOCK':
-      if (bc.applyBlock(msg.block)) {
-        save();
-        broadcast({ type: 'BLOCK', block: msg.block }, socket);
-        broadcast(miningStartPayload());
-        broadcast({ type: 'MEMPOOL', txs: bc.mempool });
-        send(socket, { type: 'OK' });
-      } else {
-        send(socket, { type: 'ERR', reason: 'invalid block' });
-        send(socket, { type: 'CHAIN', chain: bc.chain });
-        send(socket, miningStartPayload());
-      }
-      break;
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', c => {
+      size += c.length;
+      if (size > MAX_BODY) { reject(new Error('too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+      catch (e) { reject(e); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function replicate(pathStr, body) {
+  for (const p of PEERS) {
+    try {
+      const u = new URL('http://' + p + pathStr);
+      const data = JSON.stringify(body);
+      const req = http.request({
+        hostname: u.hostname,
+        port: u.port || 80,
+        path: u.pathname,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(data)
+        },
+        timeout: 5000
+      }, res => { res.resume(); });
+      req.on('error', () => {});
+      req.on('timeout', () => { req.destroy(); });
+      req.write(data);
+      req.end();
+    } catch (e) {}
   }
 }
 
-function connectPeer(addr) {
-  if (!addr || peers.has(addr) || peers.size >= MAX_OUTBOUND) return;
-  const idx = addr.lastIndexOf(':');
-  if (idx < 1) return;
-  const host = addr.substring(0, idx);
-  const port = parseInt(addr.substring(idx + 1));
-  if (!host || !Number.isInteger(port)) return;
-  if (host === '0.0.0.0') return;
-  const socket = net.connect(port, host, () => {
-    peers.set(addr, socket);
-    setupSocket(socket);
-    send(socket, { type: 'QUERY_PEERS' });
-    send(socket, { type: 'QUERY_CHAIN' });
-    send(socket, { type: 'QUERY_LOCKS' });
-  });
-  socket.setTimeout(PEER_TIMEOUT);
-  socket.on('error', () => peers.delete(addr));
-  socket.on('timeout', () => { socket.destroy(); peers.delete(addr); });
-  socket.on('close', () => peers.delete(addr));
+function mintCoin(hash, amount) {
+  if (typeof hash !== 'string' || hash.length !== 64) return { ok: false, reason: 'bad hash' };
+  if (!Number.isInteger(amount) || amount <= 0) return { ok: false, reason: 'bad amount' };
+  if (coins.has(hash)) return { ok: false, reason: 'exists' };
+  coins.set(hash, { hash, amount });
+  return { ok: true };
 }
 
-const server = net.createServer(socket => setupSocket(socket));
-server.listen(PORT, '0.0.0.0', () => {
-  console.log('Node listening on ' + PORT);
+function spendCoin(secret, outputs) {
+  if (typeof secret !== 'string' || secret.length !== 64) return { ok: false, reason: 'bad secret' };
+  if (!Array.isArray(outputs) || outputs.length === 0) return { ok: false, reason: 'bad outputs' };
+  const oldHash = sha256(secret);
+  if (!coins.has(oldHash)) return { ok: false, reason: 'unknown' };
+  if (pending.has(oldHash)) return { ok: false, reason: 'pending' };
+  const coin = coins.get(oldHash);
+  let total = 0;
+  const seen = new Set();
+  for (const o of outputs) {
+    if (typeof o.hash !== 'string' || o.hash.length !== 64) return { ok: false, reason: 'bad out hash' };
+    if (!Number.isInteger(o.amount) || o.amount <= 0) return { ok: false, reason: 'bad out amount' };
+    if (seen.has(o.hash)) return { ok: false, reason: 'dup out' };
+    if (coins.has(o.hash)) return { ok: false, reason: 'out exists' };
+    seen.add(o.hash);
+    total += o.amount;
+  }
+  if (total !== coin.amount) return { ok: false, reason: 'sum mismatch' };
+  pending.add(oldHash);
+  try {
+    coins.delete(oldHash);
+    for (const o of outputs) coins.set(o.hash, { hash: o.hash, amount: o.amount });
+    save();
+    return { ok: true };
+  } finally {
+    pending.delete(oldHash);
+  }
+}
+
+function createTask(body) {
+  const id = sha256(body.encrypted + ':' + body.expectedHash + ':' + Date.now());
+  if (tasks.has(id)) return { ok: false, reason: 'dup task' };
+  if (!Number.isInteger(body.reward) || body.reward <= 0) return { ok: false, reason: 'bad reward' };
+  if (typeof body.encrypted !== 'string' || body.encrypted.length === 0) return { ok: false, reason: 'bad encrypted' };
+  if (typeof body.expectedHash !== 'string' || body.expectedHash.length !== 64) return { ok: false, reason: 'bad expectedHash' };
+  if (typeof body.key !== 'string' || body.key.length !== 64) return { ok: false, reason: 'bad key' };
+  if (typeof body.secret !== 'string' || body.secret.length !== 64) return { ok: false, reason: 'bad secret' };
+  const oldHash = sha256(body.secret);
+  if (!coins.has(oldHash)) return { ok: false, reason: 'unknown coin' };
+  const coin = coins.get(oldHash);
+  if (coin.amount < body.reward) return { ok: false, reason: 'insufficient' };
+  if (pending.has(oldHash)) return { ok: false, reason: 'pending' };
+  pending.add(oldHash);
+  try {
+    coins.delete(oldHash);
+    const change = coin.amount - body.reward;
+    let changeSecret = null;
+    if (change > 0) {
+      changeSecret = randomSecret();
+      const changeHash = sha256(changeSecret);
+      coins.set(changeHash, { hash: changeHash, amount: change });
+    }
+    const task = {
+      id,
+      encrypted: body.encrypted,
+      key: body.key,
+      expectedHash: body.expectedHash,
+      reward: body.reward,
+      status: 'open',
+      createdAt: Date.now(),
+      claimedBy: null,
+      result: null
+    };
+    tasks.set(id, task);
+    save();
+    return { ok: true, taskId: id, changeSecret, changeAmount: change };
+  } finally {
+    pending.delete(oldHash);
+  }
+}
+
+function claimTask(id, minerId) {
+  const t = tasks.get(id);
+  if (!t) return { ok: false, reason: 'not found' };
+  if (t.status !== 'open') return { ok: false, reason: 'not open' };
+  t.status = 'claimed';
+  t.claimedBy = minerId;
+  t.claimedAt = Date.now();
+  save();
+  return { ok: true, task: t };
+}
+
+function submitTask(id, resultHash) {
+  const t = tasks.get(id);
+  if (!t) return { ok: false, reason: 'not found' };
+  if (t.status !== 'claimed') return { ok: false, reason: 'not claimed' };
+  if (typeof resultHash !== 'string' || resultHash.length !== 64) return { ok: false, reason: 'bad result' };
+  if (resultHash !== t.expectedHash) return { ok: false, reason: 'hash mismatch' };
+  t.status = 'done';
+  t.result = resultHash;
+  t.doneAt = Date.now();
+  const minerSecret = randomSecret();
+  const minerHash = sha256(minerSecret);
+  coins.set(minerHash, { hash: minerHash, amount: t.reward });
+  save();
+  return { ok: true, reward: t.reward, minerSecret };
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type'
+      });
+      return res.end();
+    }
+
+    if (req.method === 'GET' && req.url === '/state') {
+      return reply(res, 200, {
+        coins: Array.from(coins.values()),
+        tasks: Array.from(tasks.values()).filter(t => t.status === 'open')
+      });
+    }
+
+    if (req.method === 'GET' && req.url === '/ping') {
+      return reply(res, 200, { ok: true, port: PORT, peers: PEERS });
+    }
+
+    if (req.method === 'GET' && req.url === '/tasks') {
+      return reply(res, 200, { tasks: Array.from(tasks.values()).filter(t => t.status === 'open') });
+    }
+
+    if (req.method === 'POST' && req.url === '/issue') {
+      const body = await readBody(req);
+      if (body.admin !== ADMIN_KEY) return reply(res, 403, { ok: false, reason: 'forbidden' });
+      if (typeof body.secret !== 'string' || body.secret.length !== 64) return reply(res, 400, { ok: false, reason: 'bad secret' });
+      const h = sha256(body.secret);
+      const result = mintCoin(h, body.amount);
+      if (result.ok) {
+        save();
+        replicate('/replicate-mint', { hash: h, amount: body.amount });
+      }
+      return reply(res, result.ok ? 200 : 400, result);
+    }
+
+    if (req.method === 'POST' && req.url === '/spend') {
+      const body = await readBody(req);
+      const result = spendCoin(body.secret, body.outputs);
+      if (result.ok) {
+        replicate('/replicate-spend', { oldHash: sha256(body.secret), outputs: body.outputs });
+      }
+      return reply(res, result.ok ? 200 : 400, result);
+    }
+
+    if (req.method === 'POST' && req.url === '/task') {
+      const body = await readBody(req);
+      const result = createTask(body);
+      if (result.ok) {
+        const t = tasks.get(result.taskId);
+        replicate('/replicate-task', t);
+      }
+      return reply(res, result.ok ? 200 : 400, result);
+    }
+
+    if (req.method === 'POST' && req.url.startsWith('/claim/')) {
+      const id = req.url.slice('/claim/'.length);
+      const body = await readBody(req);
+      const result = claimTask(id, body.minerId || 'anon');
+      if (result.ok) {
+        replicate('/replicate-claim', { id, minerId: body.minerId || 'anon' });
+      }
+      return reply(res, result.ok ? 200 : 400, result);
+    }
+
+    if (req.method === 'POST' && req.url.startsWith('/submit/')) {
+      const id = req.url.slice('/submit/'.length);
+      const body = await readBody(req);
+      const result = submitTask(id, body.resultHash);
+      if (result.ok) {
+        replicate('/replicate-submit', { id, resultHash: body.resultHash, minerSecret: result.minerSecret, reward: result.reward });
+      }
+      return reply(res, result.ok ? 200 : 400, result);
+    }
+
+    if (req.method === 'POST' && req.url === '/replicate-mint') {
+      const body = await readBody(req);
+      mintCoin(body.hash, body.amount);
+      save();
+      return reply(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && req.url === '/replicate-spend') {
+      const body = await readBody(req);
+      if (coins.has(body.oldHash) && !pending.has(body.oldHash)) {
+        pending.add(body.oldHash);
+        try {
+          coins.delete(body.oldHash);
+          for (const o of body.outputs) coins.set(o.hash, { hash: o.hash, amount: o.amount });
+          save();
+        } finally {
+          pending.delete(body.oldHash);
+        }
+      }
+      return reply(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && req.url === '/replicate-task') {
+      const body = await readBody(req);
+      if (!tasks.has(body.id)) { tasks.set(body.id, body); save(); }
+      return reply(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && req.url === '/replicate-claim') {
+      const body = await readBody(req);
+      const t = tasks.get(body.id);
+      if (t && t.status === 'open') {
+        t.status = 'claimed';
+        t.claimedBy = body.minerId;
+        t.claimedAt = Date.now();
+        save();
+      }
+      return reply(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && req.url === '/replicate-submit') {
+      const body = await readBody(req);
+      const t = tasks.get(body.id);
+      if (t && t.status !== 'done') {
+        t.status = 'done';
+        t.result = body.resultHash;
+        t.doneAt = Date.now();
+        const minerHash = sha256(body.minerSecret);
+        coins.set(minerHash, { hash: minerHash, amount: body.reward });
+        save();
+      }
+      return reply(res, 200, { ok: true });
+    }
+
+    reply(res, 404, { error: 'not found' });
+  } catch (e) {
+    reply(res, 500, { error: e.message });
+  }
 });
 
-setInterval(() => {
-  for (const s of sockets) if (!s.destroyed) send(s, { type: 'QUERY_PEERS' });
-}, PEER_DISCOVERY_INTERVAL);
+load();
 
-PEERS.forEach(addr => connectPeer(addr));
+if (coins.size === 0) {
+  const genesisSecret = randomSecret();
+  const genesisHash = sha256(genesisSecret);
+  coins.set(genesisHash, { hash: genesisHash, amount: 1000 });
+  save();
+  console.log('=== GENESIS ===');
+  console.log('Secret: ' + genesisSecret);
+  console.log('Amount: 1000');
+  console.log('===============');
+}
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log('Ring3 node on ' + PORT);
+  if (PEERS.length) console.log('Peers: ' + PEERS.join(', '));
+});
