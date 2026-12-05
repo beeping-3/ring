@@ -20,14 +20,13 @@ const TMP_FILE = DATA_FILE + '.tmp';
 const DAILY_BUDGET = 30000;
 const MINUTE_POOL = DAILY_BUDGET / 1440;
 const SYNC_INTERVAL = 120000;
-const RELAY_TTL = 180000;
 const PEER_TTL = 240000;
 const WINDOW = 60000;
 const MIN_REMOTE_PEERS = 1;
-const MIN_RELAYERS = 2;
-const TX_CHECK_BOUNTY = 0.0001;
+const AUDIT_REWARD = 0.01;
+const AUDIT_REPORT_REWARD = 0.03;
 const RATE_WINDOW = 60000;
-const RATE = { auth: 20, relay: 300, write: 60 };
+const RATE = { auth: 20, write: 60, audit: 30 };
 
 function normalize(url) {
     try {
@@ -52,8 +51,9 @@ let data = {
     users: {},
     txs: {},
     peers: {},
-    witnessed: {},
-    checked: {}
+    lastAudit: {},
+    carry: 0,
+    lastMinute: 0
 };
 
 function persist() {
@@ -64,7 +64,7 @@ function persist() {
 if (fs.existsSync(DATA_FILE)) {
     try {
         const parsed = JSON.parse(fs.readFileSync(DATA_FILE));
-        if (parsed && parsed.users) data = Object.assign({ users: {}, txs: {}, peers: {}, witnessed: {}, checked: {} }, parsed);
+        if (parsed && parsed.users) data = Object.assign({ users: {}, txs: {}, peers: {}, lastAudit: {}, carry: 0, lastMinute: 0 }, parsed);
     } catch (e) {
         console.error('Data file corrupted, starting fresh');
     }
@@ -114,10 +114,9 @@ function balance(name) {
     return round(b);
 }
 
-function addTx(from, to, amount, reason, txId) {
+function addTx(from, to, amount, reason) {
     const tx = { id: crypto.randomBytes(12).toString('hex'), from, to, amount, ts: Date.now() };
     if (reason) tx.reason = reason;
-    if (txId) tx.txId = txId;
     data.txs[tx.id] = tx;
     return tx;
 }
@@ -127,34 +126,20 @@ function livePeers() {
     return Object.keys(data.peers).filter(p => now - (data.peers[p].lastSeen || 0) < PEER_TTL && !isSelf(p));
 }
 
-function relayTargets() {
-    return livePeers();
+function checksum() {
+    const users = Object.keys(data.users).sort().map(n => n + ':' + data.users[n].hash).join('|');
+    const txs = Object.keys(data.txs).sort().map(id => {
+        const t = data.txs[id];
+        return id + ':' + (t.from || '') + ':' + t.to + ':' + t.amount;
+    }).join('|');
+    return crypto.createHash('sha256').update(users + '#' + txs).digest('hex');
 }
 
-function makeTask(kind, txId) {
-    const targets = relayTargets();
-    if (!targets.length) return null;
-    const peer = targets[Math.floor(Math.random() * targets.length)];
-    return {
-        id: crypto.randomBytes(6).toString('hex'),
-        peer,
-        kind,
-        txId: txId || null,
-        nonce: crypto.randomBytes(12).toString('hex'),
-        url: peer + '/api/relay'
-    };
-}
-
-const pending = new Map();
-
-function announce(eventsOut, origin) {
-    for (const p of livePeers()) {
-        fetch(p + '/api/announce', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ events: eventsOut, origin: SELF })
-        }).catch(() => {});
-    }
+async function fetchChecksum(peer) {
+    try {
+        const r = await fetch(peer + '/api/checksum', { signal: AbortSignal.timeout(5000) }).then(x => x.json());
+        return r && r.checksum ? r.checksum : null;
+    } catch (e) { return null; }
 }
 
 async function syncWithPeers() {
@@ -186,12 +171,48 @@ async function syncWithPeers() {
 }
 setInterval(syncWithPeers, SYNC_INTERVAL);
 
-async function confirmRemote(task) {
-    if (!task || isSelf(task.peer)) return false;
-    try {
-        const r = await fetch(task.peer + '/api/relay/confirm/' + task.nonce, { signal: AbortSignal.timeout(5000) }).then(x => x.json());
-        return !!r.seen && r.kind === task.kind;
-    } catch (e) { return false; }
+function minuteJob() {
+    const now = Date.now();
+    const from = now - WINDOW;
+    const counts = {};
+    for (const u in data.lastAudit) {
+        if (data.lastAudit[u] >= from) counts[u] = (counts[u] || 0) + 1;
+    }
+    const workers = Object.keys(counts);
+    if (!workers.length) {
+        data.carry = round((data.carry || 0) + MINUTE_POOL);
+        data.lastMinute = now;
+        persist();
+        console.log(`Minute: no audits, carry=${data.carry}`);
+        return;
+    }
+    const total = workers.reduce((s, u) => s + counts[u], 0);
+    const pool = MINUTE_POOL + (data.carry || 0);
+    let distributed = 0;
+    const out = [];
+    for (const u of workers) {
+        const amount = Math.floor((counts[u] / total) * pool * 1e8) / 1e8;
+        if (amount <= 0) continue;
+        const tx = addTx(null, u, amount, 'audit');
+        out.push({ type: 'tx.transfer', id: tx.id, from: null, to: tx.to, amount: tx.amount, ts: tx.ts });
+        distributed += amount;
+    }
+    data.carry = round(Math.max(0, pool - distributed));
+    data.lastMinute = now;
+    persist();
+    if (out.length) announce(out, SELF);
+    console.log(`Minute: ${workers.length} auditors, distributed ${distributed.toFixed(4)}, carry=${data.carry}`);
+}
+setInterval(minuteJob, 60000);
+
+function announce(eventsOut, origin) {
+    for (const p of livePeers()) {
+        fetch(p + '/api/announce', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ events: eventsOut, origin: SELF })
+        }).catch(() => {});
+    }
 }
 
 const rate = new Map();
@@ -250,21 +271,32 @@ const server = http.createServer(async (req, res) => {
         if (p === '/' || p === '/wallet.html') return file(res, 'wallet.html', 'text/html; charset=utf-8');
         if (p === '/earner.html') return file(res, 'earner.html', 'text/html; charset=utf-8');
 
-        if (req.method === 'POST' && p === '/api/relay') {
-            if (!rateOk(ip, 'relay')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { nonce, kind } = await body(req);
-            if (typeof nonce !== 'string' || !nonce) return send(res, { success: false, error: 'bad nonce' }, 400);
-            const k = kind === 'check' ? 'check' : 'relay';
-            data.witnessed[nonce] = { kind: k, ts: Date.now() };
-            persist();
-            return send(res, { success: true });
+        if (req.method === 'GET' && p === '/api/checksum') {
+            return send(res, { success: true, self: SELF, checksum: checksum() });
         }
 
-        if (req.method === 'GET' && p.startsWith('/api/relay/confirm/')) {
-            const nonce = p.split('/').pop();
-            const w = data.witnessed[nonce];
-            if (!w) return send(res, { seen: false });
-            return send(res, { seen: true, kind: w.kind });
+        if (req.method === 'POST' && p === '/api/audit') {
+            if (!rateOk(ip, 'audit')) return send(res, { success: false, error: 'rate limited' }, 429);
+            const { username, password, target, checksum: claimed, ok } = await body(req);
+            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
+            const nTarget = normalize(target);
+            if (!nTarget || isSelf(nTarget) || !data.peers[nTarget]) return send(res, { success: false, error: 'bad target' }, 400);
+            if (typeof claimed !== 'string' || !claimed) return send(res, { success: false, error: 'bad checksum' }, 400);
+            const now = Date.now();
+            const last = data.lastAudit[username] || 0;
+            if (now - last < WINDOW) return send(res, { success: false, error: 'too soon' }, 429);
+            const realTarget = await fetchChecksum(nTarget);
+            if (!realTarget) return send(res, { success: false, error: 'target unreachable' }, 502);
+            const realSelf = checksum();
+            const matches = claimed === realTarget;
+            if (matches !== !!ok) return send(res, { success: false, error: 'checksum mismatch with your claim' }, 400);
+            data.lastAudit[username] = now;
+            const reward = ok ? AUDIT_REWARD : AUDIT_REPORT_REWARD;
+            const tx = addTx(null, username, reward, ok ? 'audit-ok' : 'audit-report');
+            persist();
+            announce([{ type: 'tx.transfer', id: tx.id, from: null, to: tx.to, amount: tx.amount, ts: tx.ts }], SELF);
+            console.log(`Audit ${ok ? 'OK' : 'REPORT'}: ${username} -> ${nTarget}, reward ${reward}`);
+            return send(res, { success: true, reward, tx });
         }
 
         if (req.method === 'POST' && p === '/api/register') {
@@ -313,92 +345,6 @@ const server = http.createServer(async (req, res) => {
                 .filter(t => t.from === username || t.to === username)
                 .sort((a, b) => b.ts - a.ts).slice(0, 50);
             return send(res, { success: true, txs: list });
-        }
-
-        if (req.method === 'POST' && p === '/api/mine/start') {
-            if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password } = await body(req);
-            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
-            if (livePeers().length < MIN_REMOTE_PEERS) return send(res, { success: false, error: 'no peers' }, 400);
-            const task = pending.get(username) || makeTask('relay');
-            if (!task) return send(res, { success: false, error: 'no peers' }, 400);
-            pending.set(username, task);
-            return send(res, { success: true, task, minutePool: MINUTE_POOL, minRelayers: MIN_RELAYERS });
-        }
-
-        if (req.method === 'POST' && p === '/api/mine/submit') {
-            const { username, password, taskId } = await body(req);
-            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
-            const task = pending.get(username);
-            if (!task || task.id !== taskId) return send(res, { success: false, error: 'unknown task' }, 400);
-            pending.delete(username);
-            const verified = await confirmRemote(task);
-            if (verified) {
-                const since = Date.now() - WINDOW;
-                const workers = new Set();
-                for (const n in data.witnessed) {
-                    const w = data.witnessed[n];
-                    if (w.kind === 'relay' && w.ts >= since && w.by) workers.add(w.by);
-                }
-                data.witnessed[task.nonce] = { kind: 'relay', ts: Date.now(), by: username };
-                workers.add(username);
-                if (workers.size >= MIN_RELAYERS) {
-                    const share = round(MINUTE_POOL / workers.size);
-                    for (const w of workers) {
-                        const tx = addTx(null, w, share, 'relay');
-                        announce([{ type: 'tx.transfer', id: tx.id, from: null, to: tx.to, amount: tx.amount, ts: tx.ts }], SELF);
-                    }
-                    console.log(`Relay verified: ${username} -> ${task.peer}, pool split ${workers.size} x ${share}`);
-                } else {
-                    console.log(`Relay verified: ${username} -> ${task.peer}, not enough relayers (${workers.size}/${MIN_RELAYERS})`);
-                }
-                persist();
-            } else {
-                console.log(`Relay NOT verified: ${username} -> ${task.peer}`);
-            }
-            const next = makeTask('relay');
-            if (next) pending.set(username, next);
-            return send(res, { success: true, task: next, verified });
-        }
-
-        if (req.method === 'POST' && p === '/api/verify/start') {
-            if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password } = await body(req);
-            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
-            if (livePeers().length < MIN_REMOTE_PEERS) return send(res, { success: false, error: 'no peers' }, 400);
-            let task = pending.get('check:' + username);
-            if (!task) {
-                const candidates = Object.values(data.txs).filter(t =>
-                    t.from !== null && !data.checked[t.id] && t.from !== username && t.to !== username
-                );
-                if (!candidates.length) return send(res, { success: false, error: 'no txs' }, 400);
-                const pick = candidates[Math.floor(Math.random() * Math.min(candidates.length, 50))];
-                task = makeTask('check', pick.id);
-                if (!task) return send(res, { success: false, error: 'no peers' }, 400);
-                pending.set('check:' + username, task);
-            }
-            return send(res, { success: true, task, bounty: TX_CHECK_BOUNTY });
-        }
-
-        if (req.method === 'POST' && p === '/api/verify/submit') {
-            const { username, password, taskId } = await body(req);
-            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
-            const key = 'check:' + username;
-            const task = pending.get(key);
-            if (!task || task.id !== taskId) return send(res, { success: false, error: 'unknown task' }, 400);
-            pending.delete(key);
-            const verified = await confirmRemote(task);
-            if (verified) {
-                const tx = data.txs[task.txId];
-                if (tx && !data.checked[tx.id] && tx.from !== username && tx.to !== username) {
-                    data.checked[tx.id] = true;
-                    const bounty = addTx(null, username, TX_CHECK_BOUNTY, 'check', tx.id);
-                    persist();
-                    announce([{ type: 'tx.transfer', id: bounty.id, from: null, to: bounty.to, amount: bounty.amount, ts: bounty.ts }], SELF);
-                    console.log(`Tx check verified: ${username} checked ${tx.id}`);
-                }
-            }
-            return send(res, { success: true, verified, bounty: verified ? TX_CHECK_BOUNTY : 0 });
         }
 
         if (req.method === 'GET' && p === '/api/state') {
@@ -455,12 +401,8 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'GET' && p === '/api/network') {
             const now = Date.now();
             const from = now - WINDOW;
-            let relays = 0;
-            const active = new Set();
-            for (const n in data.witnessed) {
-                const w = data.witnessed[n];
-                if (w.kind === 'relay' && w.ts >= from) { relays++; if (w.by) active.add(w.by); }
-            }
+            const auditors = new Set();
+            for (const u in data.lastAudit) if (data.lastAudit[u] >= from) auditors.add(u);
             return send(res, {
                 success: true,
                 self: SELF,
@@ -470,10 +412,11 @@ const server = http.createServer(async (req, res) => {
                 transactions: Object.keys(data.txs).length,
                 minutePool: MINUTE_POOL,
                 dailyBudget: DAILY_BUDGET,
-                activeRelayers: active.size,
-                relaysThisMinute: relays,
-                minRelayers: MIN_RELAYERS,
-                txCheckBounty: TX_CHECK_BOUNTY
+                carry: data.carry || 0,
+                activeAuditors: auditors.size,
+                auditReward: AUDIT_REWARD,
+                reportReward: AUDIT_REPORT_REWARD,
+                checksum: checksum()
             });
         }
 
@@ -486,16 +429,7 @@ const server = http.createServer(async (req, res) => {
     }
 });
 
-setInterval(() => {
-    const now = Date.now();
-    let removed = 0;
-    for (const n in data.witnessed) {
-        if (now - data.witnessed[n].ts > RELAY_TTL * 2) { delete data.witnessed[n]; removed++; }
-    }
-    if (removed) persist();
-}, 60000);
-
 server.listen(PORT, () => {
-    console.log(`RING node on ${PORT}, self: ${SELF}, peers: ${livePeers().length}, minute pool: ${MINUTE_POOL.toFixed(4)}`);
+    console.log(`RING node on ${PORT}, self: ${SELF}, peers: ${livePeers().length}, minute pool: ${MINUTE_POOL.toFixed(4)}, carry: ${(data.carry || 0).toFixed(4)}`);
     syncWithPeers();
 });
