@@ -8,10 +8,9 @@ class RingNode {
         this.port = port;
         this.blocks = [];
         this.transactions = [];
-        this.difficulty = 2;
-        this.miningReward = 1.0;
+        this.baseDifficulty = 2;
+        this.miningReward = 100.0;
         this.dataDir = path.join(__dirname, 'data');
-        this.firstWalletGiven = false;
         
         if (!fs.existsSync(this.dataDir)) {
             fs.mkdirSync(this.dataDir);
@@ -30,7 +29,6 @@ class RingNode {
                 const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
                 this.blocks = state.blocks || [];
                 this.transactions = state.transactions || [];
-                this.firstWalletGiven = state.firstWalletGiven || false;
             }
         } catch (e) {}
     }
@@ -41,14 +39,13 @@ class RingNode {
             fs.writeFileSync(stateFile, JSON.stringify({
                 blocks: this.blocks,
                 transactions: this.transactions,
-                firstWalletGiven: this.firstWalletGiven,
                 timestamp: Date.now()
             }));
         } catch (e) {}
     }
     
     startAutoSave() {
-        setInterval(() => this.saveState(), 30000);
+        setInterval(() => this.saveState(), 10000);
     }
     
     createGenesisBlock() {
@@ -71,6 +68,13 @@ class RingNode {
         return crypto.createHash('sha256').update(data).digest('hex');
     }
     
+    getDynamicDifficulty() {
+        const txCount = this.transactions.length;
+        if (txCount === 0) return 4; 
+        if (txCount < 5) return 3;
+        return 2;
+    }
+    
     startServer() {
         const server = http.createServer((req, res) => {
             res.setHeader('Access-Control-Allow-Origin', '*');
@@ -91,29 +95,10 @@ class RingNode {
                 res.end(JSON.stringify({
                     blocks: this.blocks.length,
                     pending: this.transactions.length,
-                    difficulty: this.difficulty
+                    difficulty: this.getDynamicDifficulty()
                 }));
             } else if (pathname === '/wallet' && req.method === 'POST') {
-                let body = '';
-                req.on('data', chunk => body += chunk);
-                req.on('end', () => {
-                    const wallet = this.generateWallet();
-                    
-                    if (!this.firstWalletGiven) {
-                        this.transactions.push({
-                            from: 'SYSTEM',
-                            to: wallet.address,
-                            amount: 100.0,
-                            timestamp: Date.now(),
-                            id: crypto.randomBytes(16).toString('hex')
-                        });
-                        this.firstWalletGiven = true;
-                        this.saveState();
-                        console.log(`First wallet ${wallet.address} got 100 RING`);
-                    }
-                    
-                    res.end(JSON.stringify(wallet));
-                });
+                res.end(JSON.stringify(this.generateWallet()));
             } else if (pathname === '/balance' && req.method === 'GET') {
                 const address = url.searchParams.get('address');
                 if (address) {
@@ -144,13 +129,14 @@ class RingNode {
             } else if (pathname === '/get-task' && req.method === 'GET') {
                 const minerAddress = url.searchParams.get('address');
                 if (minerAddress) {
+                    const difficulty = this.getDynamicDifficulty();
                     res.end(JSON.stringify({
                         task: {
                             blockIndex: this.blocks.length,
                             timestamp: Date.now(),
                             transactions: [...this.transactions],
                             previousHash: this.blocks[this.blocks.length - 1].hash,
-                            difficulty: this.difficulty
+                            difficulty: difficulty
                         }
                     }));
                 } else {
@@ -161,28 +147,47 @@ class RingNode {
                 let body = '';
                 req.on('data', chunk => body += chunk);
                 req.on('end', () => {
-                    const { address, nonce, hash } = JSON.parse(body);
-                    if (address && hash) {
-                        this.transactions.push({
-                            from: 'SYSTEM',
-                            to: address,
-                            amount: this.miningReward,
-                            timestamp: Date.now(),
-                            id: crypto.randomBytes(16).toString('hex')
-                        });
+                    const { address, nonce, hash, transactions } = JSON.parse(body);
+                    
+                    if (address && hash && transactions) {
+                        const expectedHash = this.calculateHash(
+                            this.blocks.length,
+                            0, 
+                            transactions,
+                            this.blocks[this.blocks.length - 1].hash,
+                            nonce
+                        );
                         
-                        this.blocks.push({
-                            index: this.blocks.length,
-                            timestamp: Date.now(),
-                            transactions: [...this.transactions],
-                            previousHash: this.blocks[this.blocks.length - 1].hash,
-                            hash: hash,
-                            nonce: nonce
-                        });
+                        const difficulty = this.getDynamicDifficulty();
+                        const target = '0'.repeat(difficulty);
                         
-                        this.transactions = [];
-                        this.saveState();
-                        res.end(JSON.stringify({ success: true }));
+                        if (hash === expectedHash && hash.startsWith(target)) {
+                            const rewardTx = {
+                                from: 'SYSTEM',
+                                to: address,
+                                amount: this.miningReward,
+                                timestamp: Date.now(),
+                                id: crypto.randomBytes(16).toString('hex')
+                            };
+                            
+                            const finalTxs = [...transactions, rewardTx];
+                            
+                            this.blocks.push({
+                                index: this.blocks.length,
+                                timestamp: Date.now(),
+                                transactions: finalTxs,
+                                previousHash: this.blocks[this.blocks.length - 1].hash,
+                                hash: hash,
+                                nonce: nonce
+                            });
+                            
+                            this.transactions = [];
+                            this.saveState();
+                            res.end(JSON.stringify({ success: true }));
+                        } else {
+                            res.statusCode = 400;
+                            res.end(JSON.stringify({ error: 'Invalid proof' }));
+                        }
                     } else {
                         res.statusCode = 400;
                         res.end(JSON.stringify({ error: 'Invalid result' }));
@@ -206,10 +211,6 @@ class RingNode {
                 if (tx.to === address) balance += tx.amount;
                 if (tx.from === address) balance -= tx.amount;
             });
-        });
-        this.transactions.forEach(tx => {
-            if (tx.to === address) balance += tx.amount;
-            if (tx.from === address) balance -= tx.amount;
         });
         return Math.max(0, balance);
     }
