@@ -27,6 +27,7 @@ const MIN_REMOTE_PEERS = 1;
 const RATE_WINDOW = 60000;
 const RATE = { auth: 20, write: 60, audit: 30 };
 const MINUTES_HISTORY = 60;
+const MEMO_MAX = 4096;
 
 function normalize(url) {
     try {
@@ -116,9 +117,10 @@ function balance(name) {
     return round(b);
 }
 
-function addTx(from, to, amount, reason) {
+function addTx(from, to, amount, reason, memoEnc) {
     const tx = { id: crypto.randomBytes(12).toString('hex'), from, to, amount, ts: Date.now() };
     if (reason) tx.reason = reason;
+    if (memoEnc) tx.memoEnc = memoEnc;
     data.txs[tx.id] = tx;
     return tx;
 }
@@ -151,14 +153,24 @@ async function syncWithPeers() {
             const remote = await res.json();
             let merged = 0;
             for (const name in (remote.users || {})) {
-                if (!data.users[name]) { data.users[name] = remote.users[name]; merged++; }
+                if (!data.users[name]) {
+                    data.users[name] = remote.users[name];
+                    merged++;
+                } else if (!data.users[name].publicKey && remote.users[name].publicKey) {
+                    data.users[name].publicKey = remote.users[name].publicKey;
+                    data.users[name].privateKeyEnc = remote.users[name].privateKeyEnc;
+                    merged++;
+                }
             }
             for (const id in (remote.txs || {})) {
                 if (!data.txs[id]) {
                     const t = remote.txs[id];
                     if (t.from !== null && !data.users[t.from]) continue;
                     if (!data.users[t.to]) continue;
-                    data.txs[id] = t;
+                    const tx = { id: t.id, from: t.from, to: t.to, amount: t.amount, ts: t.ts };
+                    if (t.reason) tx.reason = t.reason;
+                    if (t.memoEnc && typeof t.memoEnc === 'string' && t.memoEnc.length <= MEMO_MAX) tx.memoEnc = t.memoEnc;
+                    data.txs[id] = tx;
                     merged++;
                 }
             }
@@ -322,6 +334,37 @@ const server = http.createServer(async (req, res) => {
             return send(res, { success: true, minutes: data.minutes || [] });
         }
 
+        if (req.method === 'GET' && p.startsWith('/api/pubkey/')) {
+            const name = decodeURIComponent(p.split('/').pop());
+            const u = data.users[name];
+            if (!u || !u.publicKey) return send(res, { success: false, error: 'no key' }, 404);
+            return send(res, { success: true, username: name, publicKey: u.publicKey });
+        }
+
+        if (req.method === 'POST' && p === '/api/keys') {
+            if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
+            const { username, password } = await body(req);
+            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
+            const u = data.users[username];
+            if (!u.publicKey) return send(res, { success: false, error: 'no keys' }, 404);
+            return send(res, { success: true, publicKey: u.publicKey, privateKeyEnc: u.privateKeyEnc, salt: u.salt });
+        }
+
+        if (req.method === 'POST' && p === '/api/keys/init') {
+            if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
+            const { username, password, publicKey, privateKeyEnc } = await body(req);
+            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
+            if (typeof publicKey !== 'string' || typeof privateKeyEnc !== 'string') return send(res, { success: false, error: 'bad keys' }, 400);
+            if (publicKey.length > 4096 || privateKeyEnc.length > 4096) return send(res, { success: false, error: 'keys too large' }, 400);
+            const u = data.users[username];
+            if (u.publicKey) return send(res, { success: false, error: 'keys already set' }, 400);
+            u.publicKey = publicKey;
+            u.privateKeyEnc = privateKeyEnc;
+            persist();
+            announce([{ type: 'user.register', name: username, salt: u.salt, hash: u.hash, publicKey: u.publicKey, privateKeyEnc: u.privateKeyEnc, ts: Date.now() }], SELF);
+            return send(res, { success: true });
+        }
+
         if (req.method === 'POST' && p === '/api/audit') {
             if (!rateOk(ip, 'audit')) return send(res, { success: false, error: 'rate limited' }, 429);
             const { username, password, target, checksum: claimed, ok } = await body(req);
@@ -344,14 +387,20 @@ const server = http.createServer(async (req, res) => {
 
         if (req.method === 'POST' && p === '/api/register') {
             if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password } = await body(req);
+            const { username, password, publicKey, privateKeyEnc } = await body(req);
             if (!/^[a-zA-Z0-9_]{3,24}$/.test(username)) return send(res, { success: false, error: 'bad username' }, 400);
             if (typeof password !== 'string' || password.length < 3) return send(res, { success: false, error: 'bad password' }, 400);
             if (data.users[username]) return send(res, { success: false, error: 'taken' }, 400);
             const salt = crypto.randomBytes(8).toString('hex');
-            data.users[username] = { salt, hash: hashPassword(salt, password), createdAt: Date.now() };
+            const user = { salt, hash: hashPassword(salt, password), createdAt: Date.now() };
+            if (typeof publicKey === 'string' && typeof privateKeyEnc === 'string' && publicKey && privateKeyEnc) {
+                if (publicKey.length > 4096 || privateKeyEnc.length > 4096) return send(res, { success: false, error: 'keys too large' }, 400);
+                user.publicKey = publicKey;
+                user.privateKeyEnc = privateKeyEnc;
+            }
+            data.users[username] = user;
             persist();
-            announce([{ type: 'user.register', name: username, salt, hash: data.users[username].hash, ts: Date.now() }], SELF);
+            announce([{ type: 'user.register', name: username, salt: user.salt, hash: user.hash, publicKey: user.publicKey, privateKeyEnc: user.privateKeyEnc, ts: Date.now() }], SELF);
             return send(res, { success: true });
         }
 
@@ -370,15 +419,20 @@ const server = http.createServer(async (req, res) => {
 
         if (req.method === 'POST' && p === '/api/transfer') {
             if (!rateOk(ip, 'write')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password, to, amount } = await body(req);
+            const { username, password, to, amount, memoEnc } = await body(req);
             if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
             if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) return send(res, { success: false, error: 'bad amount' }, 400);
             if (!data.users[to]) return send(res, { success: false, error: 'recipient not found' }, 404);
             if (balance(username) < amount) return send(res, { success: false, error: 'insufficient funds' }, 400);
-            const tx = addTx(username, to, amount);
+            let cleanMemo = null;
+            if (memoEnc !== undefined && memoEnc !== null && memoEnc !== '') {
+                if (typeof memoEnc !== 'string' || memoEnc.length > MEMO_MAX) return send(res, { success: false, error: 'bad memo' }, 400);
+                cleanMemo = memoEnc;
+            }
+            const tx = addTx(username, to, amount, null, cleanMemo);
             persist();
-            announce([{ type: 'tx.transfer', id: tx.id, from: tx.from, to: tx.to, amount: tx.amount, ts: tx.ts }], SELF);
-            return send(res, { success: true, tx });
+            announce([{ type: 'tx.transfer', id: tx.id, from: tx.from, to: tx.to, amount: tx.amount, ts: tx.ts, memoEnc: tx.memoEnc }], SELF);
+            return send(res, { success: true, tx: { id: tx.id, from: tx.from, to: tx.to, amount: tx.amount, ts: tx.ts, memoEnc: tx.memoEnc } });
         }
 
         if (req.method === 'POST' && p === '/api/history') {
@@ -386,7 +440,13 @@ const server = http.createServer(async (req, res) => {
             if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
             const list = Object.values(data.txs)
                 .filter(t => t.from === username || t.to === username)
-                .sort((a, b) => b.ts - a.ts).slice(0, 50);
+                .sort((a, b) => b.ts - a.ts).slice(0, 50)
+                .map(t => {
+                    const copy = { id: t.id, from: t.from, to: t.to, amount: t.amount, ts: t.ts };
+                    if (t.reason) copy.reason = t.reason;
+                    if (t.memoEnc && (t.from === username || t.to === username)) copy.memoEnc = t.memoEnc;
+                    return copy;
+                });
             return send(res, { success: true, txs: list });
         }
 
@@ -405,14 +465,25 @@ const server = http.createServer(async (req, res) => {
             for (const e of (incoming || [])) {
                 if (!e || !e.type) continue;
                 if (e.type === 'user.register') {
-                    if (data.users[e.name]) continue;
-                    data.users[e.name] = { salt: e.salt, hash: e.hash, createdAt: e.ts || Date.now() };
+                    if (data.users[e.name]) {
+                        if (!data.users[e.name].publicKey && e.publicKey) {
+                            data.users[e.name].publicKey = e.publicKey;
+                            data.users[e.name].privateKeyEnc = e.privateKeyEnc;
+                            merged++;
+                        }
+                        continue;
+                    }
+                    const user = { salt: e.salt, hash: e.hash, createdAt: e.ts || Date.now() };
+                    if (e.publicKey) { user.publicKey = e.publicKey; user.privateKeyEnc = e.privateKeyEnc; }
+                    data.users[e.name] = user;
                     merged++;
                 } else if (e.type === 'tx.transfer') {
                     if (data.txs[e.id]) continue;
                     if (!data.users[e.to]) continue;
                     if (e.from !== null && !data.users[e.from]) continue;
-                    data.txs[e.id] = { id: e.id, from: e.from, to: e.to, amount: e.amount, ts: e.ts };
+                    const tx = { id: e.id, from: e.from, to: e.to, amount: e.amount, ts: e.ts };
+                    if (e.memoEnc && typeof e.memoEnc === 'string' && e.memoEnc.length <= MEMO_MAX) tx.memoEnc = e.memoEnc;
+                    data.txs[e.id] = tx;
                     merged++;
                 } else if (e.type === 'peer.add') {
                     const n = normalize(e.url);
