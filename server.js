@@ -17,14 +17,13 @@ const SELF = PUBLIC_URL;
 const DATA_FILE = path.join(__dirname, 'ring_data.json');
 const TMP_FILE = DATA_FILE + '.tmp';
 
-const DAILY_BUDGET = 30000;
+const DAILY_BUDGET = 30;
 const MINUTE_POOL = DAILY_BUDGET / 1440;
+const MIN_AUDITS_PER_MINUTE = 5;
 const SYNC_INTERVAL = 120000;
 const PEER_TTL = 240000;
 const WINDOW = 60000;
 const MIN_REMOTE_PEERS = 1;
-const AUDIT_REWARD = 0.01;
-const AUDIT_REPORT_REWARD = 0.03;
 const RATE_WINDOW = 60000;
 const RATE = { auth: 20, write: 60, audit: 30 };
 
@@ -179,11 +178,11 @@ function minuteJob() {
         if (data.lastAudit[u] >= from) counts[u] = (counts[u] || 0) + 1;
     }
     const workers = Object.keys(counts);
-    if (!workers.length) {
+    if (workers.length < MIN_AUDITS_PER_MINUTE) {
         data.carry = round((data.carry || 0) + MINUTE_POOL);
         data.lastMinute = now;
         persist();
-        console.log(`Minute: no audits, carry=${data.carry}`);
+        console.log(`Minute: only ${workers.length} auditors (< ${MIN_AUDITS_PER_MINUTE}), carry=${data.carry}`);
         return;
     }
     const total = workers.reduce((s, u) => s + counts[u], 0);
@@ -201,7 +200,7 @@ function minuteJob() {
     data.lastMinute = now;
     persist();
     if (out.length) announce(out, SELF);
-    console.log(`Minute: ${workers.length} auditors, distributed ${distributed.toFixed(4)}, carry=${data.carry}`);
+    console.log(`Minute: ${workers.length} auditors, distributed ${distributed.toFixed(8)}, carry=${data.carry}`);
 }
 setInterval(minuteJob, 60000);
 
@@ -287,16 +286,12 @@ const server = http.createServer(async (req, res) => {
             if (now - last < WINDOW) return send(res, { success: false, error: 'too soon' }, 429);
             const realTarget = await fetchChecksum(nTarget);
             if (!realTarget) return send(res, { success: false, error: 'target unreachable' }, 502);
-            const realSelf = checksum();
             const matches = claimed === realTarget;
             if (matches !== !!ok) return send(res, { success: false, error: 'checksum mismatch with your claim' }, 400);
             data.lastAudit[username] = now;
-            const reward = ok ? AUDIT_REWARD : AUDIT_REPORT_REWARD;
-            const tx = addTx(null, username, reward, ok ? 'audit-ok' : 'audit-report');
             persist();
-            announce([{ type: 'tx.transfer', id: tx.id, from: null, to: tx.to, amount: tx.amount, ts: tx.ts }], SELF);
-            console.log(`Audit ${ok ? 'OK' : 'REPORT'}: ${username} -> ${nTarget}, reward ${reward}`);
-            return send(res, { success: true, reward, tx });
+            console.log(`Audit ${ok ? 'OK' : 'REPORT'}: ${username} -> ${nTarget}`);
+            return send(res, { success: true, counted: true });
         }
 
         if (req.method === 'POST' && p === '/api/register') {
@@ -410,12 +405,11 @@ const server = http.createServer(async (req, res) => {
                 livePeers: livePeers(),
                 users: Object.keys(data.users).length,
                 transactions: Object.keys(data.txs).length,
-                minutePool: MINUTE_POOL,
                 dailyBudget: DAILY_BUDGET,
+                minutePool: MINUTE_POOL,
+                minAuditsPerMinute: MIN_AUDITS_PER_MINUTE,
                 carry: data.carry || 0,
                 activeAuditors: auditors.size,
-                auditReward: AUDIT_REWARD,
-                reportReward: AUDIT_REPORT_REWARD,
                 checksum: checksum()
             });
         }
@@ -430,6 +424,6 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-    console.log(`RING node on ${PORT}, self: ${SELF}, peers: ${livePeers().length}, minute pool: ${MINUTE_POOL.toFixed(4)}, carry: ${(data.carry || 0).toFixed(4)}`);
+    console.log(`RING node on ${PORT}, self: ${SELF}, peers: ${livePeers().length}, daily budget: ${DAILY_BUDGET}, minute pool: ${MINUTE_POOL.toFixed(8)}, carry: ${(data.carry || 0).toFixed(8)}`);
     syncWithPeers();
 });
