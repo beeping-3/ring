@@ -84,13 +84,16 @@ class RingNode {
                 return;
             }
             
-            if (req.url === '/status' && req.method === 'GET') {
+            const url = new URL(req.url, `http://localhost:${this.port}`);
+            const pathname = url.pathname;
+            
+            if (pathname === '/status' && req.method === 'GET') {
                 res.end(JSON.stringify({
                     blocks: this.blocks.length,
                     pending: this.transactions.length,
                     difficulty: this.difficulty
                 }));
-            } else if (req.url === '/wallet' && req.method === 'POST') {
+            } else if (pathname === '/wallet' && req.method === 'POST') {
                 let body = '';
                 req.on('data', chunk => body += chunk);
                 req.on('end', () => {
@@ -111,8 +114,7 @@ class RingNode {
                     
                     res.end(JSON.stringify(wallet));
                 });
-            } else if (req.url.startsWith('/balance') && req.method === 'GET') {
-                const url = new URL(req.url, `http://localhost:${this.port}`);
+            } else if (pathname === '/balance' && req.method === 'GET') {
                 const address = url.searchParams.get('address');
                 if (address) {
                     res.end(JSON.stringify({ balance: this.getBalance(address) }));
@@ -120,7 +122,7 @@ class RingNode {
                     res.statusCode = 400;
                     res.end(JSON.stringify({ error: 'Address required' }));
                 }
-            } else if (req.url === '/send' && req.method === 'POST') {
+            } else if (pathname === '/send' && req.method === 'POST') {
                 let body = '';
                 req.on('data', chunk => body += chunk);
                 req.on('end', () => {
@@ -139,8 +141,7 @@ class RingNode {
                         res.end(JSON.stringify({ error: 'Invalid transaction' }));
                     }
                 });
-            } else if (req.url.startsWith('/get-task') && req.method === 'GET') {
-                const url = new URL(req.url, `http://localhost:${this.port}`);
+            } else if (pathname === '/get-task' && req.method === 'GET') {
                 const minerAddress = url.searchParams.get('address');
                 if (minerAddress) {
                     res.end(JSON.stringify({
@@ -156,7 +157,7 @@ class RingNode {
                     res.statusCode = 400;
                     res.end(JSON.stringify({ error: 'Address required' }));
                 }
-            } else if (req.url === '/submit-result' && req.method === 'POST') {
+            } else if (pathname === '/submit-result' && req.method === 'POST') {
                 let body = '';
                 req.on('data', chunk => body += chunk);
                 req.on('end', () => {
