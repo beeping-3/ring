@@ -11,7 +11,7 @@ const CHAIN_FILE = path.join(__dirname, 'chain.json');
 const MEMPOOL_FILE = path.join(__dirname, 'mempool.json');
 const DATA_FILE = path.join(__dirname, 'data.json');
 
-const GENESIS_REWARD = 50;
+const GENESIS_REWARD = 30;
 const HALVING_EVERY = 100000;
 const TARGET_BLOCK_TIME = 30;
 const DIFFICULTY_WINDOW = 10;
