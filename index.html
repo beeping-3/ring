@@ -14,57 +14,31 @@ body {
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     min-height: 100vh;
 }
-.container {
-    max-width: 800px; padding: 40px 20px; text-align: center;
-}
+.container { max-width: 800px; padding: 40px 20px; text-align: center; }
 h1 { font-size: 42px; color: #f0f0f2; margin: 0 0 10px; letter-spacing: 2px; }
 h1 span { color: #7a7a82; }
-p {
-    font-size: 18px; color: #b8b8be; margin-bottom: 40px;
-    line-height: 1.6;
-}
+p { font-size: 18px; color: #b8b8be; margin-bottom: 40px; line-height: 1.6; }
 .section-title {
     font-size: 13px; color: #7a7a82; text-transform: uppercase;
     letter-spacing: 0.1em; margin: 40px 0 20px; font-weight: 700;
 }
-.buttons {
-    display: flex; gap: 16px; justify-content: center; flex-wrap: wrap;
-}
+.buttons { display: flex; gap: 16px; justify-content: center; flex-wrap: wrap; }
 a.btn {
     display: inline-flex; align-items: center; justify-content: center;
     padding: 12px 24px; font-size: 15px; font-family: inherit; font-weight: 600;
     background: #2e2e34; color: #e6e6ea;
     border: 1px solid #3a3a42; border-radius: 8px;
-    text-decoration: none; cursor: pointer;
-    transition: all 0.2s ease;
-    min-width: 160px;
+    text-decoration: none; cursor: pointer; transition: all 0.2s ease; min-width: 160px;
 }
-a.btn:hover {
-    background: #38383f; border-color: #5a5a66; transform: translateY(-2px);
-}
+a.btn:hover { background: #38383f; border-color: #5a5a66; transform: translateY(-2px); }
 a.btn:active { transform: translateY(0); }
-.download-btn {
-    background: #202024; color: #b8b8be; border-color: #2e2e34;
-}
-.download-btn:hover {
-    background: #2a2a2f; color: #f0f0f2; border-color: #4a4a54;
-}
-
-.source-link {
-    margin-top: 60px;
-    padding-top: 20px;
-    border-top: 1px solid #2c2c31;
-}
-.source-link a {
-    color: #7a7a82;
-    text-decoration: none;
-    font-size: 13px;
-    transition: color 0.2s;
-}
-.source-link a:hover {
-    color: #f0f0f2;
-    text-decoration: underline;
-}
+.download-btn { background: #202024; color: #b8b8be; border-color: #2e2e34; }
+.download-btn:hover { background: #2a2a2f; color: #f0f0f2; border-color: #4a4a54; }
+.nodes-btn { background: #3a3a42; color: #f0f0f2; border-color: #5a5a66; }
+.nodes-btn:hover { background: #4a4a54; border-color: #6a6a76; }
+.source-link { margin-top: 60px; padding-top: 20px; border-top: 1px solid #2c2c31; }
+.source-link a { color: #7a7a82; text-decoration: none; font-size: 13px; transition: color 0.2s; }
+.source-link a:hover { color: #f0f0f2; text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -73,6 +47,11 @@ a.btn:active { transform: translateY(0); }
     <p>
         RING is a simple decentralized cryptocurrency with its own P2P network, written from scratch in Node.js. It uses UTXO, a memory-based mining algorithm, and pays miners with block rewards and fees. No presale, no ICO, no central server.
     </p>
+
+    <div class="section-title">Network</div>
+    <div class="buttons">
+        <a href="nodes.html" class="btn nodes-btn">View Public Nodes</a>
+    </div>
 
     <div class="section-title">Download Web Version</div>
     <div class="buttons">
