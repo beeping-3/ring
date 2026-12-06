@@ -17,6 +17,8 @@ const DIFFICULTY_WINDOW = 10;
 const MEMORY_SIZE = 16 * 1024 * 1024;
 const JUMPS = 1000;
 const MAX_TX_SIZE = 200000;
+const DATA_MAX = 32;
+const FEE_PERCENT = 3;
 
 let peers = [];
 let chain = [];
@@ -55,7 +57,7 @@ function blockHash(b) {
 function txId(tx) {
     return sha256hex(Buffer.from(
         tx.type + '|' + (tx.from || '') + '|' + tx.to + '|' + tx.amount + '|' + (tx.nonce || '') + '|' +
-        JSON.stringify(tx.inputs || []) + '|' + JSON.stringify(tx.outputs || [])
+        JSON.stringify(tx.inputs || []) + '|' + JSON.stringify(tx.outputs || []) + '|' + (tx.data || '')
     ));
 }
 function targetFromHex(hex) { return BigInt('0x' + hex); }
@@ -128,6 +130,11 @@ function verifyTxAgainst(utxo, tx, seen) {
     if (!tx || tx.type !== 'transfer') return 'bad tx type';
     if (!Array.isArray(tx.inputs) || !Array.isArray(tx.outputs)) return 'bad tx shape';
     if (!tx.inputs.length || !tx.outputs.length) return 'empty inputs/outputs';
+    if (tx.data !== undefined && tx.data !== null && tx.data !== '') {
+        if (typeof tx.data !== 'string' || tx.data.length > DATA_MAX || !/^[a-zA-Z0-9]+$/.test(tx.data)) {
+            return 'bad data';
+        }
+    }
     let inSum = 0, outSum = 0;
     for (const inp of tx.inputs) {
         const key = inp.tx + ':' + inp.index;
@@ -160,7 +167,7 @@ function verifyBlock(block, prev) {
     if (typeof block.fees !== 'number' || block.fees < 0) return 'bad fees';
     if (!Array.isArray(block.txs) || !block.txs.length) return 'no txs';
     if (block.txs[0].type !== 'coinbase') return 'first not coinbase';
-    if (block.txs[0].amount !== rewardAt(block.index) + block.fees) return 'bad coinbase amount';
+    if (block.txs[0].amount !== Math.round((rewardAt(block.index) + block.fees) * 1e8) / 1e8) return 'bad coinbase amount';
     if (block.txs[0].to.length !== 64) return 'bad coinbase address';
     const expectedMemory = memoryHashFor(block.index, block.prev, block.ts, block.target, block.nonce);
     if (expectedMemory !== block.memoryHash) return 'bad memoryHash';
@@ -356,7 +363,8 @@ const server = http.createServer(async (req, res) => {
                     target: tip.target, peers: peers.length, mempool: mempool.length,
                     totalEmitted: Math.round(totalEmitted * 1e8) / 1e8,
                     nextReward: rewardAt(tip.index + 1),
-                    difficultyWindow: DIFFICULTY_WINDOW, targetBlockTime: TARGET_BLOCK_TIME
+                    difficultyWindow: DIFFICULTY_WINDOW, targetBlockTime: TARGET_BLOCK_TIME,
+                    feePercent: FEE_PERCENT, dataMax: DATA_MAX
                 });
             } catch (e) {
                 console.error('[stats]', e && e.stack ? e.stack : e);
@@ -371,10 +379,36 @@ const server = http.createServer(async (req, res) => {
             const seen = new Set();
             const err = verifyTxAgainst(utxo, tx, seen);
             if (err) return send(res, { ok: false, error: err }, 400);
+            let inSum = 0, outSum = 0;
+            for (const inp of tx.inputs) {
+                const key = inp.tx + ':' + inp.index;
+                if (utxo.has(key)) inSum += utxo.get(key).amount;
+            }
+            for (const out of tx.outputs) outSum += out.amount;
+            const fee = Math.round((inSum - outSum) * 1e8) / 1e8;
             mempool.push(tx);
             saveMempool();
             broadcastTx(tx);
-            return send(res, { ok: true, accepted: true });
+            return send(res, { ok: true, accepted: true, fee });
+        }
+        if (req.method === 'POST' && p === '/data') {
+            const { txId: id, address } = await body(req);
+            if (!id || !address) return send(res, { ok: false, error: 'bad request' }, 400);
+            for (const b of chain) {
+                for (const tx of b.txs) {
+                    if (tx.id === id && tx.data) {
+                        if (tx.to === address) return send(res, { ok: true, data: tx.data });
+                        return send(res, { ok: false, error: 'forbidden' }, 403);
+                    }
+                }
+            }
+            for (const tx of mempool) {
+                if (tx.id === id && tx.data) {
+                    if (tx.to === address) return send(res, { ok: true, data: tx.data });
+                    return send(res, { ok: false, error: 'forbidden' }, 403);
+                }
+            }
+            return send(res, { ok: false, error: 'not found' }, 404);
         }
         if (req.method === 'POST' && p === '/block') {
             const { block } = await body(req);
