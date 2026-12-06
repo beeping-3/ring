@@ -30,7 +30,7 @@ p {
 .buttons {
     display: flex; gap: 16px; justify-content: center; flex-wrap: wrap;
 }
-button, a.btn {
+a.btn {
     display: inline-flex; align-items: center; justify-content: center;
     padding: 12px 24px; font-size: 15px; font-family: inherit; font-weight: 600;
     background: #2e2e34; color: #e6e6ea;
@@ -39,12 +39,10 @@ button, a.btn {
     transition: all 0.2s ease;
     min-width: 160px;
 }
-button:hover, a.btn:hover {
+a.btn:hover {
     background: #38383f; border-color: #5a5a66; transform: translateY(-2px);
 }
-button:active, a.btn:active { transform: translateY(0); }
-.primary { background: #4a4a54; border-color: #5a5a66; color: #fff; }
-.primary:hover { background: #5a5a66; }
+a.btn:active { transform: translateY(0); }
 .download-btn {
     background: #202024; color: #b8b8be; border-color: #2e2e34;
 }
@@ -59,12 +57,6 @@ button:active, a.btn:active { transform: translateY(0); }
     <p>
         RING is a simple decentralized cryptocurrency with its own P2P network, written from scratch in Node.js. It uses UTXO, a memory-based mining algorithm, and pays miners with block rewards and fees. No presale, no ICO, no central server.
     </p>
-
-    <div class="section-title">Open in Browser</div>
-    <div class="buttons">
-        <a href="web/wallet.html" target="_blank" class="btn primary">Web Wallet</a>
-        <a href="web/miner.html" target="_blank" class="btn primary">Web Miner</a>
-    </div>
 
     <div class="section-title">Download Web Version</div>
     <div class="buttons">
