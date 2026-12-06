@@ -83,8 +83,8 @@ function targetFromDifficulty(d) {
 }
 function rewardAt(index) {
     if (typeof index !== 'number' || !Number.isFinite(index) || index < 0) return 0;
-    const halvings = Math.floor(index / HALVING_EVERY);
-    return Math.floor((GENESIS_REWARD / Math.pow(2, halvings)) * 1e8) / 1e8;
+    const r = GENESIS_REWARD / (1 + index / HALVING_EVERY);
+    return Math.floor(r * 1e8) / 1e8;
 }
 function genesisBlock() {
     const tx = { type: 'coinbase', to: sha256hex(Buffer.from('genesis')), amount: GENESIS_REWARD, id: '' };
