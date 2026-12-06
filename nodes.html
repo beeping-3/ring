@@ -41,10 +41,13 @@ a:hover { color: #f0f0f2; text-decoration: underline; }
 async function loadNodes() {
     const box = document.getElementById('nodeList');
     try {
-        const res = await fetch('http://51.75.147.230:30025/peers');
+        const mainNode = 'http://51.75.147.230:30025';
+        const proxyUrl = 'https://corsproxy.io/?' + encodeURIComponent(mainNode + '/peers');
+        
+        const res = await fetch(proxyUrl);
         const data = await res.json();
         
-        const allNodes = ['http://51.75.147.230:30025', ...data.peers];
+        const allNodes = [mainNode, ...data.peers];
         
         box.innerHTML = '';
         for (const node of allNodes) {
