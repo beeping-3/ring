@@ -4,253 +4,299 @@ const fs = require('fs');
 const path = require('path');
 
 const PORT = parseInt(process.argv[2], 10);
-if (!PORT) {
-    console.log('Usage: PUBLIC_URL=http://host:port node server.js <port> [peer-url]');
-    process.exit(1);
-}
-const PUBLIC_URL = normalize(process.env.PUBLIC_URL || '');
-if (!PUBLIC_URL) {
-    console.log('PUBLIC_URL is required, e.g. PUBLIC_URL=http://51.75.147.230:30025');
-    process.exit(1);
-}
-const SELF = PUBLIC_URL;
-const DATA_FILE = path.join(__dirname, 'ring_data.json');
-const TMP_FILE = DATA_FILE + '.tmp';
+if (!PORT) { console.log('Usage: node node.js <port> [peer-url]'); process.exit(1); }
 
-const DAILY_BUDGET = 30;
-const MINUTE_POOL = DAILY_BUDGET / 1440;
-const MIN_AUDITS_PER_MINUTE = 1;
-const SYNC_INTERVAL = 120000;
-const PEER_TTL = 240000;
-const WINDOW = 60000;
-const MIN_REMOTE_PEERS = 1;
-const RATE_WINDOW = 60000;
-const RATE = { auth: 20, write: 60, audit: 30 };
-const MINUTES_HISTORY = 60;
-const MEMO_MAX = 4096;
-const FEE_PERCENT = 3;
-const MIN_TRANSFER = 0.01;
+const PEERS_FILE = path.join(__dirname, 'peers.json');
+const CHAIN_FILE = path.join(__dirname, 'chain.json');
+const MEMPOOL_FILE = path.join(__dirname, 'mempool.json');
 
-function normalize(url) {
-    try {
-        const u = new URL(String(url).replace(/^ws/, 'http'));
-        const scheme = u.protocol === 'https:' ? 'https' : 'http';
-        const host = u.hostname.toLowerCase();
-        const port = parseInt(u.port, 10) || (scheme === 'https' ? 443 : 80);
-        return scheme + '://' + host + ':' + port;
-    } catch (e) { return null; }
-}
+const GENESIS_REWARD = 50;
+const HALVING_EVERY = 100000;
+const TARGET_BLOCK_TIME = 30;
+const DIFFICULTY_WINDOW = 10;
+const MEMORY_SIZE = 16 * 1024 * 1024;
+const JUMPS = 1000;
+const MAX_TX_SIZE = 200000;
 
-function isSelf(url) {
-    const n = normalize(url);
-    return !n || n === SELF;
-}
+let peers = [];
+let chain = [];
+let mempool = [];
 
-function round(n) {
-    return Math.round(n * 1e8) / 1e8;
-}
+function sha256(buf) { return crypto.createHash('sha256').update(buf).digest(); }
+function sha256hex(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
 
-let data = {
-    users: {},
-    txs: {},
-    peers: {},
-    lastAudit: {},
-    carry: 0,
-    lastMinute: 0,
-    minutes: []
-};
-
-function persist() {
-    fs.writeFileSync(TMP_FILE, JSON.stringify(data));
-    fs.renameSync(TMP_FILE, DATA_FILE);
-}
-
-if (fs.existsSync(DATA_FILE)) {
-    try {
-        const parsed = JSON.parse(fs.readFileSync(DATA_FILE));
-        if (parsed && parsed.users) data = Object.assign({ users: {}, txs: {}, peers: {}, lastAudit: {}, carry: 0, lastMinute: 0, minutes: [] }, parsed);
-        if (!Array.isArray(data.minutes)) data.minutes = [];
-    } catch (e) {
-        console.error('Data file corrupted, starting fresh');
+function loadJSON(file, def) {
+    if (fs.existsSync(file)) {
+        try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return def; }
     }
+    return def;
+}
+function saveJSON(file, obj) {
+    fs.writeFileSync(file + '.tmp', JSON.stringify(obj));
+    fs.renameSync(file + '.tmp', file);
 }
 
-function addPeer(url) {
-    const n = normalize(url);
-    if (!n || isSelf(n)) return false;
-    if (!data.peers[n]) data.peers[n] = { url: n, lastSeen: Date.now() };
-    else data.peers[n].lastSeen = Date.now();
-    return true;
+function loadPeers() { peers = loadJSON(PEERS_FILE, []); if (!Array.isArray(peers)) peers = []; }
+function savePeers() { saveJSON(PEERS_FILE, peers); }
+function loadChain() {
+    chain = loadJSON(CHAIN_FILE, []);
+    if (!Array.isArray(chain) || !chain.length) { chain = [genesisBlock()]; saveChain(); }
+}
+function saveChain() { saveJSON(CHAIN_FILE, chain); }
+function loadMempool() { mempool = loadJSON(MEMPOOL_FILE, []); if (!Array.isArray(mempool)) mempool = []; }
+function saveMempool() { saveJSON(MEMPOOL_FILE, mempool); }
+
+function blockHash(b) {
+    return sha256hex(Buffer.from(
+        b.index + '|' + b.prev + '|' + b.ts + '|' + b.target + '|' + b.nonce + '|' +
+        b.memoryHash + '|' + JSON.stringify(b.txs) + '|' + b.fees
+    ));
+}
+function txId(tx) {
+    return sha256hex(Buffer.from(
+        tx.type + '|' + (tx.from || '') + '|' + tx.to + '|' + tx.amount + '|' + (tx.nonce || '') + '|' +
+        JSON.stringify(tx.inputs || []) + '|' + JSON.stringify(tx.outputs || [])
+    ));
+}
+function targetFromHex(hex) { return BigInt('0x' + hex); }
+function hexFromTarget(t) { return t.toString(16).padStart(64, '0'); }
+function targetFromDifficulty(d) {
+    const max = BigInt('0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff');
+    return max / d;
+}
+function rewardAt(index) {
+    const halvings = Math.floor(index / HALVING_EVERY);
+    return Math.floor((GENESIS_REWARD / Math.pow(2, halvings)) * 1e8) / 1e8;
+}
+function genesisBlock() {
+    const tx = { type: 'coinbase', to: sha256hex(Buffer.from('genesis')), amount: GENESIS_REWARD, id: '' };
+    tx.id = txId(tx);
+    const b = {
+        index: 0, prev: '0'.repeat(64), ts: 1700000000000,
+        target: hexFromTarget(targetFromDifficulty(1n)),
+        nonce: 0, memoryHash: '0'.repeat(64), fees: 0, txs: [tx], hash: ''
+    };
+    b.hash = blockHash(b);
+    return b;
 }
 
-const seeds = [];
-if (process.argv[3]) seeds.push(process.argv[3]);
-if (process.env.PEERS) for (const p of process.env.PEERS.split(',')) if (p.trim()) seeds.push(p.trim());
-for (const s of seeds) addPeer(s);
-persist();
-
-for (const s of seeds) {
-    const target = normalize(s);
-    if (!target || isSelf(target)) continue;
-    fetch(target + '/api/announce', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ events: [{ type: 'peer.add', url: SELF, ts: Date.now() }], origin: SELF })
-    }).catch(() => {});
-}
-
-function hashPassword(salt, password) {
-    return crypto.scryptSync(password, salt, 32).toString('hex');
-}
-
-function checkAuth(name, password) {
-    const u = data.users[name];
-    if (!u) return false;
-    return hashPassword(u.salt, password) === u.hash;
-}
-
-function balance(name) {
-    let b = 0;
-    for (const id in data.txs) {
-        const t = data.txs[id];
-        if (t.to === name) b += t.amount;
-        if (t.from === name) b -= t.amount;
+function memoryHashFor(index, prev, ts, target, nonce) {
+    const seed = sha256(Buffer.from(index + '|' + prev + '|' + ts + '|' + target));
+    const mem = Buffer.alloc(MEMORY_SIZE);
+    let h = sha256(seed);
+    for (let i = 0; i < MEMORY_SIZE; i += 32) { h.copy(mem, i); h = sha256(h); }
+    const base = sha256(Buffer.from(String(nonce)));
+    let idx = base.readUInt32BE(0) % MEMORY_SIZE;
+    for (let i = 0; i < JUMPS; i++) {
+        const v = mem.readUInt32BE((idx % (MEMORY_SIZE - 4)) & ~3);
+        idx = (idx + v) % MEMORY_SIZE;
     }
-    return round(b);
+    const val = mem.readUInt32BE((idx % (MEMORY_SIZE - 4)) & ~3);
+    return sha256hex(Buffer.from(idx + '|' + val));
 }
 
-function addTx(from, to, amount, reason, memoEnc) {
-    const tx = { id: crypto.randomBytes(12).toString('hex'), from, to, amount, ts: Date.now() };
-    if (reason) tx.reason = reason;
-    if (memoEnc) tx.memoEnc = memoEnc;
-    data.txs[tx.id] = tx;
-    return tx;
+function utxoFromChain(upToIndex) {
+    const utxo = new Map();
+    const limit = upToIndex === undefined ? chain.length : upToIndex;
+    for (let bi = 0; bi < limit; bi++) {
+        for (const tx of chain[bi].txs) {
+            if (tx.type === 'coinbase') {
+                utxo.set(tx.id + ':0', { address: tx.to, amount: tx.amount, spent: false });
+            } else {
+                for (let i = 0; i < tx.outputs.length; i++) {
+                    utxo.set(tx.id + ':' + i, { address: tx.outputs[i].address, amount: tx.outputs[i].amount, spent: false });
+                }
+                for (const inp of tx.inputs) {
+                    const key = inp.tx + ':' + inp.index;
+                    if (utxo.has(key)) utxo.get(key).spent = true;
+                }
+            }
+        }
+    }
+    return utxo;
 }
 
-function livePeers() {
-    const now = Date.now();
-    return Object.keys(data.peers).filter(p => now - (data.peers[p].lastSeen || 0) < PEER_TTL && !isSelf(p));
+function balanceOf(address) {
+    const utxo = utxoFromChain();
+    let s = 0;
+    for (const [, v] of utxo) if (!v.spent && v.address === address) s += v.amount;
+    return Math.round(s * 1e8) / 1e8;
 }
 
-function checksum() {
-    const users = Object.keys(data.users).sort().map(n => n + ':' + data.users[n].hash).join('|');
-    const txs = Object.keys(data.txs).sort().map(id => {
-        const t = data.txs[id];
-        return id + ':' + (t.from || '') + ':' + t.to + ':' + t.amount;
-    }).join('|');
-    return crypto.createHash('sha256').update(users + '#' + txs).digest('hex');
+function unspentFor(address) {
+    const utxo = utxoFromChain();
+    const out = [];
+    for (const [key, v] of utxo) if (!v.spent && v.address === address) out.push({ key, amount: v.amount });
+    return out;
 }
 
-async function fetchChecksum(peer) {
+function verifyTxAgainst(utxo, tx, seen) {
+    if (!tx || tx.type !== 'transfer') return 'bad tx type';
+    if (!Array.isArray(tx.inputs) || !Array.isArray(tx.outputs)) return 'bad tx shape';
+    if (!tx.inputs.length || !tx.outputs.length) return 'empty inputs/outputs';
+    let inSum = 0, outSum = 0;
+    for (const inp of tx.inputs) {
+        const key = inp.tx + ':' + inp.index;
+        if (!utxo.has(key)) return 'missing utxo ' + key;
+        const u = utxo.get(key);
+        if (u.spent) return 'utxo already spent ' + key;
+        if (seen.has(key)) return 'double spend in tx/block ' + key;
+        seen.add(key);
+        const phrase = inp.phrase;
+        if (typeof phrase !== 'string' || phrase.length < 16) return 'bad phrase';
+        if (sha256hex(Buffer.from(phrase)) !== u.address) return 'phrase mismatch ' + key;
+        inSum += u.amount;
+        u.spent = true;
+    }
+    for (const out of tx.outputs) {
+        if (typeof out.address !== 'string' || out.address.length !== 64) return 'bad out address';
+        if (typeof out.amount !== 'number' || !Number.isFinite(out.amount) || out.amount <= 0) return 'bad out amount';
+        outSum += out.amount;
+    }
+    if (outSum > inSum) return 'outputs exceed inputs';
+    if (txId(tx) !== tx.id) return 'bad tx id';
+    return null;
+}
+
+function verifyBlock(block, prev) {
+    if (!block || typeof block.index !== 'number') return 'bad index';
+    if (block.index !== prev.index + 1) return 'bad index';
+    if (block.prev !== prev.hash) return 'bad prev';
+    if (!/^[0-9a-f]{64}$/.test(block.target)) return 'bad target';
+    if (typeof block.fees !== 'number' || block.fees < 0) return 'bad fees';
+    if (!Array.isArray(block.txs) || !block.txs.length) return 'no txs';
+    if (block.txs[0].type !== 'coinbase') return 'first not coinbase';
+    if (block.txs[0].amount !== rewardAt(block.index) + block.fees) return 'bad coinbase amount';
+    if (block.txs[0].to.length !== 64) return 'bad coinbase address';
+    const expectedMemory = memoryHashFor(block.index, block.prev, block.ts, block.target, block.nonce);
+    if (expectedMemory !== block.memoryHash) return 'bad memoryHash';
+    if (blockHash(block) !== block.hash) return 'bad hash';
+    const h = BigInt('0x' + block.hash);
+    const t = targetFromHex(block.target);
+    if (h > t) return 'hash above target';
+    const utxo = utxoFromChain(block.index);
+    const seen = new Set();
+    let fees = 0;
+    for (let i = 1; i < block.txs.length; i++) {
+        const tx = block.txs[i];
+        const err = verifyTxAgainst(utxo, tx, seen);
+        if (err) return err;
+        let inSum = 0, outSum = 0;
+        for (const inp of tx.inputs) inSum += utxo.get(inp.tx + ':' + inp.index) ? 0 : 0;
+        for (const inp of tx.inputs) {
+            const k = inp.tx + ':' + inp.index;
+            if (!seen.has('sum:' + k)) { seen.add('sum:' + k); }
+        }
+        for (const inp of tx.inputs) {
+            const prevUtxo = utxoFromChain(block.index);
+        }
+        let s = 0, o = 0;
+        for (const inp of tx.inputs) {
+            const key = inp.tx + ':' + inp.index;
+            const found = utxoFromChain(block.index).get(key);
+        }
+        for (const out of tx.outputs) o += out.amount;
+        for (const inp of tx.inputs) {
+            const key = inp.tx + ':' + inp.index;
+            const u = utxoFromChain(block.index).get(key);
+        }
+        let ins = 0;
+        for (const inp of tx.inputs) {
+            const key = inp.tx + ':' + inp.index;
+            const u = utxoFromChain(block.index).get(key);
+        }
+        const snapshot = utxoFromChain(block.index);
+        let totalIn = 0;
+        for (const inp of tx.inputs) totalIn += snapshot.get(inp.tx + ':' + inp.index).amount;
+        let totalOut = 0;
+        for (const out of tx.outputs) totalOut += out.amount;
+        fees += totalIn - totalOut;
+    }
+    fees = Math.round(fees * 1e8) / 1e8;
+    if (fees !== block.fees) return 'fees mismatch';
+    return null;
+}
+
+function validateChain(c) {
+    if (!Array.isArray(c) || !c.length) return 'empty';
+    if (c[0].index !== 0 || c[0].hash !== blockHash(c[0])) return 'bad genesis';
+    for (let i = 1; i < c.length; i++) {
+        const err = verifyBlock(c[i], c[i - 1]);
+        if (err) return 'block ' + i + ': ' + err;
+    }
+    return null;
+}
+
+function replaceChain(newChain) {
+    if (!Array.isArray(newChain) || newChain.length <= chain.length) return { ok: false, error: 'not longer' };
+    const err = validateChain(newChain);
+    if (err) return { ok: false, error: err };
+    chain = newChain;
+    saveChain();
+    mempool = [];
+    saveMempool();
+    return { ok: true };
+}
+
+function nextTarget() {
+    if (chain.length < DIFFICULTY_WINDOW + 1) return targetFromHex(chain[chain.length - 1].target);
+    const first = chain[chain.length - DIFFICULTY_WINDOW];
+    const last = chain[chain.length - 1];
+    const elapsed = last.ts - first.ts;
+    const expected = TARGET_BLOCK_TIME * DIFFICULTY_WINDOW;
+    const lastTarget = targetFromHex(last.target);
+    if (elapsed <= 0) return lastTarget;
+    let nt = lastTarget * BigInt(elapsed) / BigInt(expected);
+    const maxTarget = targetFromDifficulty(1n);
+    if (nt > maxTarget) nt = maxTarget;
+    if (nt < 1n) nt = 1n;
+    return nt;
+}
+
+function selfUrl() { return 'http://localhost:' + PORT; }
+
+async function fetchJSON(url, opts) {
     try {
-        const r = await fetch(peer + '/api/checksum', { signal: AbortSignal.timeout(5000) }).then(x => x.json());
-        return r && r.checksum ? r.checksum : null;
+        const r = await fetch(url, Object.assign({ signal: AbortSignal.timeout(5000) }, opts || {}));
+        return await r.json();
     } catch (e) { return null; }
 }
 
 async function syncWithPeers() {
-    for (const peer of livePeers()) {
+    for (const peer of peers.slice()) {
         try {
-            const res = await fetch(peer + '/api/state', { signal: AbortSignal.timeout(5000) });
-            const remote = await res.json();
-            let merged = 0;
-            for (const name in (remote.users || {})) {
-                if (!data.users[name]) {
-                    data.users[name] = remote.users[name];
-                    merged++;
-                } else if (!data.users[name].publicKey && remote.users[name].publicKey) {
-                    data.users[name].publicKey = remote.users[name].publicKey;
-                    data.users[name].privateKeyEnc = remote.users[name].privateKeyEnc;
-                    merged++;
-                }
+            const remote = await fetchJSON(peer + '/chain');
+            if (remote && Array.isArray(remote.chain) && remote.chain.length > chain.length) {
+                const r = replaceChain(remote.chain);
+                if (r.ok) console.log(`[sync] chain replaced from ${peer}, height ${chain.length - 1}`);
+                else console.log(`[sync] reject from ${peer}: ${r.error}`);
             }
-            for (const id in (remote.txs || {})) {
-                if (!data.txs[id]) {
-                    const t = remote.txs[id];
-                    if (t.from !== null && !data.users[t.from]) continue;
-                    if (!data.users[t.to]) continue;
-                    if (t.from !== null && t.from !== t.to && balance(t.from) < t.amount) continue;
-                    const tx = { id: t.id, from: t.from, to: t.to, amount: t.amount, ts: t.ts };
-                    if (t.reason) tx.reason = t.reason;
-                    if (t.memoEnc && typeof t.memoEnc === 'string' && t.memoEnc.length <= MEMO_MAX) tx.memoEnc = t.memoEnc;
-                    data.txs[id] = tx;
-                    merged++;
-                }
+            const rp = await fetchJSON(peer + '/peers');
+            if (rp && Array.isArray(rp.peers)) {
+                for (const p of rp.peers) if (p !== selfUrl() && !peers.includes(p)) peers.push(p);
+                savePeers();
             }
-            for (const p of (remote.peers || [])) {
-                const n = normalize(p);
-                if (n && !isSelf(n) && !data.peers[n]) { data.peers[n] = { url: n, lastSeen: 0 }; merged++; }
-            }
-            data.peers[peer].lastSeen = Date.now();
-            if (merged) { persist(); console.log(`Synced ${merged} from ${peer}`); }
         } catch (e) {}
     }
 }
-setInterval(syncWithPeers, SYNC_INTERVAL);
 
-function minuteJob() {
-    const now = Date.now();
-    const from = now - WINDOW;
-    const counts = {};
-    for (const u in data.lastAudit) {
-        if (data.lastAudit[u] >= from) counts[u] = (counts[u] || 0) + 1;
-    }
-    const workers = Object.keys(counts);
-    const carryBefore = data.carry || 0;
-    if (workers.length < MIN_AUDITS_PER_MINUTE) {
-        data.carry = round(carryBefore + MINUTE_POOL);
-        data.lastMinute = now;
-        data.minutes.push({ ts: now, auditors: workers.length, relays: 0, distributed: 0, carry: data.carry });
-        if (data.minutes.length > MINUTES_HISTORY) data.minutes.splice(0, data.minutes.length - MINUTES_HISTORY);
-        persist();
-        console.log(`Minute: only ${workers.length} auditors (< ${MIN_AUDITS_PER_MINUTE}), carry=${data.carry}`);
-        return;
-    }
-    const total = workers.reduce((s, u) => s + counts[u], 0);
-    const pool = MINUTE_POOL + carryBefore;
-    let distributed = 0;
-    const out = [];
-    for (const u of workers) {
-        const amount = Math.floor((counts[u] / total) * pool * 1e8) / 1e8;
-        if (amount <= 0) continue;
-        const tx = addTx(null, u, amount, 'audit');
-        out.push({ type: 'tx.transfer', id: tx.id, from: null, to: tx.to, amount: tx.amount, ts: tx.ts });
-        distributed += amount;
-    }
-    data.carry = round(Math.max(0, pool - distributed));
-    data.lastMinute = now;
-    data.minutes.push({ ts: now, auditors: workers.length, relays: total, distributed: round(distributed), carry: data.carry });
-    if (data.minutes.length > MINUTES_HISTORY) data.minutes.splice(0, data.minutes.length - MINUTES_HISTORY);
-    persist();
-    if (out.length) announce(out, SELF);
-    console.log(`Minute: ${workers.length} auditors, distributed ${distributed.toFixed(8)}, carry=${data.carry}`);
-}
-setInterval(minuteJob, 60000);
-
-function announce(eventsOut, origin) {
-    for (const p of livePeers()) {
-        fetch(p + '/api/announce', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ events: eventsOut, origin: SELF })
+function broadcastBlock(block) {
+    for (const peer of peers) {
+        fetch(peer + '/block', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ block })
         }).catch(() => {});
     }
 }
 
-const rate = new Map();
-
-function rateOk(ip, cls) {
-    const key = ip + ':' + cls;
-    const now = Date.now();
-    let b = rate.get(key);
-    if (!b || now - b.start > RATE_WINDOW) { b = { start: now, count: 0 }; rate.set(key, b); }
-    b.count++;
-    return b.count <= (RATE[cls] || 60);
+function broadcastTx(tx) {
+    for (const peer of peers) {
+        fetch(peer + '/tx', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tx })
+        }).catch(() => {});
+    }
 }
-setInterval(() => {
-    const now = Date.now();
-    for (const [k, b] of rate) if (now - b.start > RATE_WINDOW * 2) rate.delete(k);
-}, 60000);
 
 function send(res, obj, code = 200) {
     res.writeHead(code, {
@@ -262,24 +308,25 @@ function send(res, obj, code = 200) {
     res.end(JSON.stringify(obj));
 }
 
-function file(res, name, type) {
+function body(req) {
+    return new Promise((resolve, reject) => {
+        let b = '';
+        req.on('data', c => { if ((b += c).length > MAX_TX_SIZE + 500000) { reject(new Error('too large')); req.destroy(); } });
+        req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch (e) { reject(e); } });
+        req.on('error', reject);
+    });
+}
+
+function serveFile(res, name, type) {
     fs.readFile(path.join(__dirname, name), (err, c) => {
         if (err) { res.writeHead(404); res.end('Not found'); }
         else { res.writeHead(200, { 'Content-Type': type, 'Access-Control-Allow-Origin': '*' }); res.end(c); }
     });
 }
 
-function body(req) {
-    return new Promise((resolve, reject) => {
-        let b = '';
-        req.on('data', c => { if ((b += c).length > 200000) { reject(new Error('too large')); req.destroy(); } });
-        req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch (e) { reject(e); } });
-        req.on('error', reject);
-    });
-}
-
 const server = http.createServer(async (req, res) => {
-    const p = new URL(req.url, 'http://x').pathname;
+    const u = new URL(req.url, 'http://x');
+    const p = u.pathname;
     if (req.method === 'OPTIONS') {
         res.writeHead(204, {
             'Access-Control-Allow-Origin': '*',
@@ -288,273 +335,99 @@ const server = http.createServer(async (req, res) => {
         });
         return res.end();
     }
-    const ip = req.socket.remoteAddress || 'unknown';
     try {
-        if (p === '/' || p === '/wallet.html') return file(res, 'wallet.html', 'text/html; charset=utf-8');
-        if (p === '/earner.html') return file(res, 'earner.html', 'text/html; charset=utf-8');
+        if (p === '/' || p === '/wallet.html') return serveFile(res, 'wallet.html', 'text/html; charset=utf-8');
+        if (p === '/earner.html') return serveFile(res, 'earner.html', 'text/html; charset=utf-8');
 
-        if (req.method === 'GET' && p === '/api/checksum') {
-            return send(res, { success: true, self: SELF, checksum: checksum() });
+        if (req.method === 'GET' && p === '/') {
+            return send(res, { ok: true, port: PORT, height: chain.length - 1, peers: peers.length, mempool: mempool.length });
         }
-
-        if (req.method === 'GET' && p === '/api/stats') {
-            const now = Date.now();
-            const from = now - WINDOW;
-            let totalEmitted = 0;
-            let totalTx = 0;
-            let totalFees = 0;
-            for (const id in data.txs) {
-                totalTx++;
-                const t = data.txs[id];
-                if (t.from === null) totalEmitted += t.amount;
-                if (t.reason === 'fee') totalFees += t.amount;
-            }
-            const auditors = {};
-            let relaysThisMinute = 0;
-            for (const u in data.lastAudit) {
-                if (data.lastAudit[u] >= from) { auditors[u] = true; relaysThisMinute++; }
-            }
-            const auditorsNow = Object.keys(auditors).length;
-            const carry = data.carry || 0;
-            const nextPool = round(MINUTE_POOL + carry);
-            return send(res, {
-                success: true,
-                self: SELF,
-                uptimeSec: Math.floor(process.uptime()),
-                livePeers: livePeers().length,
-                totalUsers: Object.keys(data.users).length,
-                totalTx,
-                totalEmitted: round(totalEmitted),
-                totalFees: round(totalFees),
-                auditorsNow,
-                relaysThisMinute,
-                minutePool: MINUTE_POOL,
-                carry: round(carry),
-                nextPool,
-                dailyBudget: DAILY_BUDGET,
-                minAuditsPerMinute: MIN_AUDITS_PER_MINUTE,
-                feePercent: FEE_PERCENT,
-                minTransfer: MIN_TRANSFER
-            });
-        }
-
-        if (req.method === 'GET' && p === '/api/minutes') {
-            return send(res, { success: true, minutes: data.minutes || [] });
-        }
-
-        if (req.method === 'GET' && p.startsWith('/api/pubkey/')) {
-            const name = decodeURIComponent(p.split('/').pop());
-            const u = data.users[name];
-            if (!u || !u.publicKey) return send(res, { success: false, error: 'no key' }, 404);
-            return send(res, { success: true, username: name, publicKey: u.publicKey });
-        }
-
-        if (req.method === 'POST' && p === '/api/keys') {
-            if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password } = await body(req);
-            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
-            const u = data.users[username];
-            if (!u.publicKey) return send(res, { success: false, error: 'no keys' }, 404);
-            return send(res, { success: true, publicKey: u.publicKey, privateKeyEnc: u.privateKeyEnc, salt: u.salt });
-        }
-
-        if (req.method === 'POST' && p === '/api/keys/init') {
-            if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password, publicKey, privateKeyEnc } = await body(req);
-            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
-            if (typeof publicKey !== 'string' || typeof privateKeyEnc !== 'string') return send(res, { success: false, error: 'bad keys' }, 400);
-            if (publicKey.length > 4096 || privateKeyEnc.length > 4096) return send(res, { success: false, error: 'keys too large' }, 400);
-            const u = data.users[username];
-            if (u.publicKey) return send(res, { success: false, error: 'keys already set' }, 400);
-            u.publicKey = publicKey;
-            u.privateKeyEnc = privateKeyEnc;
-            persist();
-            announce([{ type: 'user.register', name: username, salt: u.salt, hash: u.hash, publicKey: u.publicKey, privateKeyEnc: u.privateKeyEnc, ts: Date.now() }], SELF);
-            return send(res, { success: true });
-        }
-
-        if (req.method === 'POST' && p === '/api/audit') {
-            if (!rateOk(ip, 'audit')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password, target, checksum: claimed, ok } = await body(req);
-            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
-            const nTarget = normalize(target);
-            if (!nTarget || isSelf(nTarget) || !data.peers[nTarget]) return send(res, { success: false, error: 'bad target' }, 400);
-            if (typeof claimed !== 'string' || !claimed) return send(res, { success: false, error: 'bad checksum' }, 400);
-            const now = Date.now();
-            const last = data.lastAudit[username] || 0;
-            if (now - last < WINDOW) return send(res, { success: false, error: 'too soon' }, 429);
-            const realTarget = await fetchChecksum(nTarget);
-            if (!realTarget) return send(res, { success: false, error: 'target unreachable' }, 502);
-            const matches = claimed === realTarget;
-            if (matches !== !!ok) return send(res, { success: false, error: 'checksum mismatch with your claim' }, 400);
-            data.lastAudit[username] = now;
-            persist();
-            console.log(`Audit ${ok ? 'OK' : 'REPORT'}: ${username} -> ${nTarget}`);
-            return send(res, { success: true, counted: true });
-        }
-
-        if (req.method === 'POST' && p === '/api/register') {
-            if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password, publicKey, privateKeyEnc, saltHex } = await body(req);
-            if (!/^[a-zA-Z0-9_]{3,24}$/.test(username)) return send(res, { success: false, error: 'bad username' }, 400);
-            if (typeof password !== 'string' || password.length < 3) return send(res, { success: false, error: 'bad password' }, 400);
-            if (data.users[username]) return send(res, { success: false, error: 'taken' }, 400);
-            let salt;
-            if (typeof saltHex === 'string' && /^[a-f0-9]{16}$/.test(saltHex)) salt = saltHex;
-            else salt = crypto.randomBytes(8).toString('hex');
-            const user = { salt, hash: hashPassword(salt, password), createdAt: Date.now() };
-            if (typeof publicKey === 'string' && typeof privateKeyEnc === 'string' && publicKey && privateKeyEnc) {
-                if (publicKey.length > 4096 || privateKeyEnc.length > 4096) return send(res, { success: false, error: 'keys too large' }, 400);
-                user.publicKey = publicKey;
-                user.privateKeyEnc = privateKeyEnc;
-            }
-            data.users[username] = user;
-            persist();
-            announce([{ type: 'user.register', name: username, salt: user.salt, hash: user.hash, publicKey: user.publicKey, privateKeyEnc: user.privateKeyEnc, ts: Date.now() }], SELF);
-            return send(res, { success: true });
-        }
-
-        if (req.method === 'POST' && p === '/api/login') {
-            if (!rateOk(ip, 'auth')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password } = await body(req);
-            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
-            return send(res, { success: true });
-        }
-
-        if (req.method === 'GET' && p.startsWith('/api/balance/')) {
-            const name = decodeURIComponent(p.split('/').pop());
-            if (!data.users[name]) return send(res, { success: false, error: 'not found' }, 404);
-            return send(res, { success: true, username: name, balance: balance(name) });
-        }
-
-        if (req.method === 'POST' && p === '/api/transfer') {
-            if (!rateOk(ip, 'write')) return send(res, { success: false, error: 'rate limited' }, 429);
-            const { username, password, to, amount, memoEnc } = await body(req);
-            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
-            if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) return send(res, { success: false, error: 'bad amount' }, 400);
-            if (amount < MIN_TRANSFER) return send(res, { success: false, error: 'amount too small, min ' + MIN_TRANSFER }, 400);
-            if (!data.users[to]) return send(res, { success: false, error: 'recipient not found' }, 404);
-            if (to === username) return send(res, { success: false, error: 'cannot send to self' }, 400);
-            const fee = round(amount * FEE_PERCENT / 100);
-            const total = round(amount + fee);
-            if (balance(username) < total) return send(res, { success: false, error: 'insufficient funds (need ' + total + ' incl. ' + FEE_PERCENT + '% fee)' }, 400);
-            let cleanMemo = null;
-            if (memoEnc !== undefined && memoEnc !== null && memoEnc !== '') {
-                if (typeof memoEnc !== 'string' || memoEnc.length > MEMO_MAX) return send(res, { success: false, error: 'bad memo' }, 400);
-                cleanMemo = memoEnc;
-            }
-            const tx = addTx(username, to, amount, null, cleanMemo);
-            const feeTx = addTx(username, null, fee, 'fee');
-            persist();
-            announce([
-                { type: 'tx.transfer', id: tx.id, from: tx.from, to: tx.to, amount: tx.amount, ts: tx.ts, memoEnc: tx.memoEnc },
-                { type: 'tx.transfer', id: feeTx.id, from: feeTx.from, to: null, amount: feeTx.amount, ts: feeTx.ts, reason: 'fee' }
-            ], SELF);
-            return send(res, { success: true, tx: { id: tx.id, from: tx.from, to: tx.to, amount: tx.amount, ts: tx.ts, memoEnc: tx.memoEnc }, fee: { id: feeTx.id, amount: feeTx.amount } });
-        }
-
-        if (req.method === 'POST' && p === '/api/history') {
-            const { username, password } = await body(req);
-            if (!checkAuth(username, password)) return send(res, { success: false, error: 'wrong credentials' }, 401);
-            const list = Object.values(data.txs)
-                .filter(t => t.from === username || t.to === username)
-                .sort((a, b) => b.ts - a.ts).slice(0, 50)
-                .map(t => {
-                    const copy = { id: t.id, from: t.from, to: t.to, amount: t.amount, ts: t.ts };
-                    if (t.reason) copy.reason = t.reason;
-                    if (t.memoEnc && (t.from === username || t.to === username)) copy.memoEnc = t.memoEnc;
-                    return copy;
-                });
-            return send(res, { success: true, txs: list });
-        }
-
-        if (req.method === 'GET' && p === '/api/state') {
-            return send(res, {
-                users: data.users,
-                txs: data.txs,
-                peers: Object.keys(data.peers),
-                self: SELF
-            });
-        }
-
-        if (req.method === 'POST' && p === '/api/announce') {
-            const { events: incoming, origin } = await body(req);
-            let merged = 0;
-            for (const e of (incoming || [])) {
-                if (!e || !e.type) continue;
-                if (e.type === 'user.register') {
-                    if (data.users[e.name]) {
-                        if (!data.users[e.name].publicKey && e.publicKey) {
-                            data.users[e.name].publicKey = e.publicKey;
-                            data.users[e.name].privateKeyEnc = e.privateKeyEnc;
-                            merged++;
-                        }
-                        continue;
-                    }
-                    const user = { salt: e.salt, hash: e.hash, createdAt: e.ts || Date.now() };
-                    if (e.publicKey) { user.publicKey = e.publicKey; user.privateKeyEnc = e.privateKeyEnc; }
-                    data.users[e.name] = user;
-                    merged++;
-                } else if (e.type === 'tx.transfer') {
-                    if (data.txs[e.id]) continue;
-                    if (e.from !== null && !data.users[e.from]) continue;
-                    if (e.to !== null && !data.users[e.to]) continue;
-                    if (e.from !== null && balance(e.from) < e.amount) continue;
-                    const tx = { id: e.id, from: e.from, to: e.to, amount: e.amount, ts: e.ts };
-                    if (e.reason) tx.reason = e.reason;
-                    if (e.memoEnc && typeof e.memoEnc === 'string' && e.memoEnc.length <= MEMO_MAX) tx.memoEnc = e.memoEnc;
-                    data.txs[e.id] = tx;
-                    merged++;
-                } else if (e.type === 'peer.add') {
-                    const n = normalize(e.url);
-                    if (n && !isSelf(n) && !data.peers[n]) {
-                        data.peers[n] = { url: n, lastSeen: 0 };
-                        merged++;
-                    }
-                }
-            }
-            if (merged) {
-                persist();
-                const outgoing = [];
-                for (const e of (incoming || [])) {
-                    if (!e || !e.type) continue;
-                    if (e.type === 'user.register' || e.type === 'tx.transfer') outgoing.push(e);
-                }
-                if (outgoing.length && origin !== SELF) announce(outgoing, origin);
-            }
-            return send(res, { success: true, applied: merged });
-        }
-
-        if (req.method === 'POST' && p === '/api/peers') {
+        if (req.method === 'GET' && p === '/chain') return send(res, { chain });
+        if (req.method === 'GET' && p === '/peers') return send(res, { peers });
+        if (req.method === 'POST' && p === '/peers') {
             const { peer } = await body(req);
-            addPeer(peer);
-            persist();
-            return send(res, { success: true, peers: Object.keys(data.peers) });
+            if (typeof peer === 'string' && /^https?:\/\//.test(peer) && peer !== selfUrl() && !peers.includes(peer)) {
+                peers.push(peer);
+                savePeers();
+            }
+            return send(res, { ok: true, peers });
         }
-
-        if (req.method === 'GET' && p === '/api/network') {
-            const now = Date.now();
-            const from = now - WINDOW;
-            const auditors = new Set();
-            for (const u in data.lastAudit) if (data.lastAudit[u] >= from) auditors.add(u);
+        if (req.method === 'GET' && p === '/balance') {
+            const address = u.searchParams.get('address') || '';
+            return send(res, { address, balance: balanceOf(address) });
+        }
+        if (req.method === 'GET' && p === '/utxo') {
+            const address = u.searchParams.get('address');
+            const all = [];
+            const utxo = utxoFromChain();
+            for (const [key, v] of utxo) if (!v.spent) all.push({ key, address: v.address, amount: v.amount });
+            return send(res, { utxo: address ? all.filter(x => x.address === address) : all });
+        }
+        if (req.method === 'GET' && p === '/tip') {
+            const tip = chain[chain.length - 1];
+            const nt = nextTarget();
             return send(res, {
-                success: true,
-                self: SELF,
-                peers: Object.keys(data.peers),
-                livePeers: livePeers(),
-                users: Object.keys(data.users).length,
-                transactions: Object.keys(data.txs).length,
-                dailyBudget: DAILY_BUDGET,
-                minutePool: MINUTE_POOL,
-                minAuditsPerMinute: MIN_AUDITS_PER_MINUTE,
-                carry: data.carry || 0,
-                activeAuditors: auditors.size,
-                checksum: checksum(),
-                feePercent: FEE_PERCENT,
-                minTransfer: MIN_TRANSFER
+                index: tip.index, hash: tip.hash, target: tip.target,
+                nextTarget: hexFromTarget(nt), reward: rewardAt(tip.index + 1), height: chain.length - 1
             });
         }
-
+        if (req.method === 'GET' && p === '/stats') {
+            const tip = chain[chain.length - 1];
+            let totalEmitted = 0;
+            for (const b of chain) totalEmitted += b.txs[0].amount;
+            return send(res, {
+                ok: true, height: tip.index, tipHash: tip.hash,
+                target: tip.target, peers: peers.length, mempool: mempool.length,
+                totalEmitted: Math.round(totalEmitted * 1e8) / 1e8,
+                nextReward: rewardAt(tip.index + 1),
+                difficultyWindow: DIFFICULTY_WINDOW, targetBlockTime: TARGET_BLOCK_TIME
+            });
+        }
+        if (req.method === 'POST' && p === '/tx') {
+            const { tx } = await body(req);
+            if (!tx) return send(res, { ok: false, error: 'no tx' }, 400);
+            if (mempool.find(t => t.id === tx.id)) return send(res, { ok: true, duplicate: true });
+            const utxo = utxoFromChain();
+            const seen = new Set();
+            const err = verifyTxAgainst(utxo, tx, seen);
+            if (err) return send(res, { ok: false, error: err }, 400);
+            mempool.push(tx);
+            saveMempool();
+            broadcastTx(tx);
+            return send(res, { ok: true, accepted: true });
+        }
+        if (req.method === 'POST' && p === '/block') {
+            const { block } = await body(req);
+            if (!block) return send(res, { ok: false, error: 'no block' }, 400);
+            const tip = chain[chain.length - 1];
+            if (block.index === tip.index + 1) {
+                const err = verifyBlock(block, tip);
+                if (err) return send(res, { ok: false, error: err }, 400);
+                chain.push(block);
+                saveChain();
+                mempool = mempool.filter(t => !block.txs.some(bt => bt.id === t.id));
+                saveMempool();
+                console.log(`[block] ${block.index} ${block.hash.slice(0, 12)} txs=${block.txs.length} fees=${block.fees}`);
+                broadcastBlock(block);
+                return send(res, { ok: true, accepted: true });
+            }
+            if (block.index > tip.index + 1) {
+                await syncWithPeers();
+                const tip2 = chain[chain.length - 1];
+                if (block.index === tip2.index + 1) {
+                    const err = verifyBlock(block, tip2);
+                    if (err) return send(res, { ok: false, error: err }, 400);
+                    chain.push(block);
+                    saveChain();
+                    mempool = mempool.filter(t => !block.txs.some(bt => bt.id === t.id));
+                    saveMempool();
+                    broadcastBlock(block);
+                    return send(res, { ok: true, accepted: true });
+                }
+            }
+            return send(res, { ok: false, error: 'stale block' }, 400);
+        }
+        if (req.method === 'GET' && p === '/mempool') return send(res, { mempool });
         res.writeHead(404);
         res.end('Not found');
     } catch (e) {
@@ -564,7 +437,16 @@ const server = http.createServer(async (req, res) => {
     }
 });
 
+loadPeers();
+loadChain();
+loadMempool();
+if (process.argv[3]) {
+    const p = process.argv[3].replace(/\/+$/, '');
+    if (p !== selfUrl() && !peers.includes(p)) { peers.push(p); savePeers(); }
+}
+
 server.listen(PORT, () => {
-    console.log(`RING node on ${PORT}, self: ${SELF}, peers: ${livePeers().length}, daily budget: ${DAILY_BUDGET}, minute pool: ${MINUTE_POOL.toFixed(8)}, carry: ${(data.carry || 0).toFixed(8)}, fee: ${FEE_PERCENT}%, min transfer: ${MIN_TRANSFER}`);
+    console.log(`node on ${PORT}, height ${chain.length - 1}, peers ${peers.length}, mempool ${mempool.length}`);
     syncWithPeers();
+    setInterval(syncWithPeers, 60000);
 });
