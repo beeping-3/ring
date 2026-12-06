@@ -123,13 +123,6 @@ function balanceOf(address) {
     return Math.round(s * 1e8) / 1e8;
 }
 
-function unspentFor(address) {
-    const utxo = utxoFromChain();
-    const out = [];
-    for (const [key, v] of utxo) if (!v.spent && v.address === address) out.push({ key, amount: v.amount });
-    return out;
-}
-
 function verifyTxAgainst(utxo, tx, seen) {
     if (!tx || tx.type !== 'transfer') return 'bad tx type';
     if (!Array.isArray(tx.inputs) || !Array.isArray(tx.outputs)) return 'bad tx shape';
@@ -140,7 +133,7 @@ function verifyTxAgainst(utxo, tx, seen) {
         if (!utxo.has(key)) return 'missing utxo ' + key;
         const u = utxo.get(key);
         if (u.spent) return 'utxo already spent ' + key;
-        if (seen.has(key)) return 'double spend in tx/block ' + key;
+        if (seen.has(key)) return 'double spend ' + key;
         seen.add(key);
         const phrase = inp.phrase;
         if (typeof phrase !== 'string' || phrase.length < 16) return 'bad phrase';
@@ -156,6 +149,22 @@ function verifyTxAgainst(utxo, tx, seen) {
     if (outSum > inSum) return 'outputs exceed inputs';
     if (txId(tx) !== tx.id) return 'bad tx id';
     return null;
+}
+
+function computeFees(txs, upToIndex) {
+    const utxo = utxoFromChain(upToIndex);
+    let fees = 0;
+    for (const tx of txs) {
+        if (tx.type !== 'transfer') continue;
+        let inSum = 0, outSum = 0;
+        for (const inp of tx.inputs) {
+            const key = inp.tx + ':' + inp.index;
+            if (utxo.has(key)) { inSum += utxo.get(key).amount; utxo.get(key).spent = true; }
+        }
+        for (const out of tx.outputs) outSum += out.amount;
+        fees += (inSum - outSum);
+    }
+    return Math.round(fees * 1e8) / 1e8;
 }
 
 function verifyBlock(block, prev) {
@@ -182,35 +191,12 @@ function verifyBlock(block, prev) {
         const err = verifyTxAgainst(utxo, tx, seen);
         if (err) return err;
         let inSum = 0, outSum = 0;
-        for (const inp of tx.inputs) inSum += utxo.get(inp.tx + ':' + inp.index) ? 0 : 0;
-        for (const inp of tx.inputs) {
-            const k = inp.tx + ':' + inp.index;
-            if (!seen.has('sum:' + k)) { seen.add('sum:' + k); }
-        }
-        for (const inp of tx.inputs) {
-            const prevUtxo = utxoFromChain(block.index);
-        }
-        let s = 0, o = 0;
         for (const inp of tx.inputs) {
             const key = inp.tx + ':' + inp.index;
-            const found = utxoFromChain(block.index).get(key);
+            if (utxo.has(key)) inSum += utxo.get(key).amount;
         }
-        for (const out of tx.outputs) o += out.amount;
-        for (const inp of tx.inputs) {
-            const key = inp.tx + ':' + inp.index;
-            const u = utxoFromChain(block.index).get(key);
-        }
-        let ins = 0;
-        for (const inp of tx.inputs) {
-            const key = inp.tx + ':' + inp.index;
-            const u = utxoFromChain(block.index).get(key);
-        }
-        const snapshot = utxoFromChain(block.index);
-        let totalIn = 0;
-        for (const inp of tx.inputs) totalIn += snapshot.get(inp.tx + ':' + inp.index).amount;
-        let totalOut = 0;
-        for (const out of tx.outputs) totalOut += out.amount;
-        fees += totalIn - totalOut;
+        for (const out of tx.outputs) outSum += out.amount;
+        fees += (inSum - outSum);
     }
     fees = Math.round(fees * 1e8) / 1e8;
     if (fees !== block.fees) return 'fees mismatch';
@@ -317,13 +303,6 @@ function body(req) {
     });
 }
 
-function serveFile(res, name, type) {
-    fs.readFile(path.join(__dirname, name), (err, c) => {
-        if (err) { res.writeHead(404); res.end('Not found'); }
-        else { res.writeHead(200, { 'Content-Type': type, 'Access-Control-Allow-Origin': '*' }); res.end(c); }
-    });
-}
-
 const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://x');
     const p = u.pathname;
@@ -336,9 +315,6 @@ const server = http.createServer(async (req, res) => {
         return res.end();
     }
     try {
-        if (p === '/' || p === '/wallet.html') return serveFile(res, 'wallet.html', 'text/html; charset=utf-8');
-        if (p === '/earner.html') return serveFile(res, 'earner.html', 'text/html; charset=utf-8');
-
         if (req.method === 'GET' && p === '/') {
             return send(res, { ok: true, port: PORT, height: chain.length - 1, peers: peers.length, mempool: mempool.length });
         }
@@ -367,7 +343,7 @@ const server = http.createServer(async (req, res) => {
             const tip = chain[chain.length - 1];
             const nt = nextTarget();
             return send(res, {
-                index: tip.index, hash: tip.hash, target: tip.target,
+                index: tip.index, hash: tip.hash, target: tip.target, ts: Date.now(),
                 nextTarget: hexFromTarget(nt), reward: rewardAt(tip.index + 1), height: chain.length - 1
             });
         }
