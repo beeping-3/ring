@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RING - WEBSITE</title>
+<style>
+* { box-sizing: border-box; }
+body {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    margin: 0; padding: 0;
+    background: #1b1b1d; color: #d8d8dc;
+    font-size: 15px; line-height: 1.6;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    min-height: 100vh;
+}
+.container {
+    max-width: 800px; padding: 40px 20px; text-align: center;
+}
+h1 { font-size: 42px; color: #f0f0f2; margin: 0 0 10px; letter-spacing: 2px; }
+h1 span { color: #7a7a82; }
+p {
+    font-size: 18px; color: #b8b8be; margin-bottom: 40px;
+    line-height: 1.6;
+}
+.section-title {
+    font-size: 13px; color: #7a7a82; text-transform: uppercase;
+    letter-spacing: 0.1em; margin: 40px 0 20px; font-weight: 700;
+}
+.buttons {
+    display: flex; gap: 16px; justify-content: center; flex-wrap: wrap;
+}
+button, a.btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 12px 24px; font-size: 15px; font-family: inherit; font-weight: 600;
+    background: #2e2e34; color: #e6e6ea;
+    border: 1px solid #3a3a42; border-radius: 8px;
+    text-decoration: none; cursor: pointer;
+    transition: all 0.2s ease;
+    min-width: 160px;
+}
+button:hover, a.btn:hover {
+    background: #38383f; border-color: #5a5a66; transform: translateY(-2px);
+}
+button:active, a.btn:active { transform: translateY(0); }
+.primary { background: #4a4a54; border-color: #5a5a66; color: #fff; }
+.primary:hover { background: #5a5a66; }
+.download-btn {
+    background: #202024; color: #b8b8be; border-color: #2e2e34;
+}
+.download-btn:hover {
+    background: #2a2a2f; color: #f0f0f2; border-color: #4a4a54;
+}
+</style>
+</head>
+<body>
+<div class="container">
+    <h1>RING <span>Network</span></h1>
+    <p>
+        RING is a simple decentralized cryptocurrency with its own P2P network, written from scratch in Node.js. It uses UTXO, a memory-based mining algorithm, and pays miners with block rewards and fees. No presale, no ICO, no central server.
+    </p>
+
+    <div class="section-title">Open in Browser</div>
+    <div class="buttons">
+        <a href="web/wallet.html" target="_blank" class="btn primary">Web Wallet</a>
+        <a href="web/miner.html" target="_blank" class="btn primary">Web Miner</a>
+    </div>
+
+    <div class="section-title">Download Web Version</div>
+    <div class="buttons">
+        <a href="web/wallet.html" download class="btn download-btn">Download wallet.html</a>
+        <a href="web/miner.html" download class="btn download-btn">Download miner.html</a>
+    </div>
+
+    <div class="section-title">Download for Windows</div>
+    <div class="buttons">
+        <a href="ring-wallet/RingWallet.exe" download class="btn download-btn">RingWallet.exe</a>
+        <a href="ring-miner/RingMiner.exe" download class="btn download-btn">RingMiner.exe</a>
+    </div>
+</div>
+</body>
+</html>
