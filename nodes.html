@@ -42,18 +42,23 @@ async function loadNodes() {
     const box = document.getElementById('nodeList');
     try {
         const mainNode = 'http://51.75.147.230:30025';
-        const proxyUrl = 'https://proxy.cors.dev/?' + encodeURIComponent(mainNode + '/peers');
+        const proxyUrl = 'https://api.allorigins.win/get?url=' + encodeURIComponent(mainNode + '/peers');
         
         const res = await fetch(proxyUrl);
-        const data = await res.json();
+        const wrapper = await res.json();
         
-        const allNodes = [mainNode, ...data.peers];
-        
-        box.innerHTML = '';
-        for (const node of allNodes) {
-            const span = document.createElement('span');
-            span.textContent = node;
-            box.appendChild(span);
+        if (wrapper.contents) {
+            const data = JSON.parse(wrapper.contents);
+            const allNodes = [mainNode, ...data.peers];
+            
+            box.innerHTML = '';
+            for (const node of allNodes) {
+                const span = document.createElement('span');
+                span.textContent = node;
+                box.appendChild(span);
+            }
+        } else {
+            throw new Error('Empty response');
         }
     } catch (e) {
         box.innerHTML = '<span class="error">Failed to load nodes. The main node is unreachable.</span>';
