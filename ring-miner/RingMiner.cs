@@ -96,10 +96,8 @@ class RingMiner
         var seedStr = nextIndex + "|" + prevHash + "|" + blockTs + "|" + nextTarget;
         var seed = Sha256Hex(seedStr);
         var seedBytes = HexToBytes(seed);
-        var seed2 = Sha256Hex(seedBytes);
-        var seed2Bytes = HexToBytes(seed2);
 
-        var mem = BuildMemory(seed2Bytes);
+        var mem = BuildMemory(seedBytes);
         var target = System.Numerics.BigInteger.Parse("0" + nextTarget, System.Globalization.NumberStyles.HexNumber);
 
         long nonce = 0;
@@ -132,7 +130,7 @@ class RingMiner
                 coinbase["to"] = address;
                 coinbase["amount"] = reward;
                 coinbase["id"] = "";
-                var coinbaseIdStr = "coinbase" + "|" + "" + "|" + address + "|" + reward + "|" + "" + "|" + "[]" + "|" + "[]" + "|" + "";
+                var coinbaseIdStr = "coinbase" + "|" + "" + "|" + address + "|" + reward + "|" + "" + "|" + "[]" + "|" + "[]" + "|" + "" + "|" + nextIndex + "|" + prevHash;
                 coinbase["id"] = Sha256Hex(coinbaseIdStr);
 
                 var txs = new List<object>();
