@@ -49,6 +49,22 @@ a.btn:active { transform: translateY(0); }
 .download-btn:hover {
     background: #2a2a2f; color: #f0f0f2; border-color: #4a4a54;
 }
+
+.source-link {
+    margin-top: 60px;
+    padding-top: 20px;
+    border-top: 1px solid #2c2c31;
+}
+.source-link a {
+    color: #7a7a82;
+    text-decoration: none;
+    font-size: 13px;
+    transition: color 0.2s;
+}
+.source-link a:hover {
+    color: #f0f0f2;
+    text-decoration: underline;
+}
 </style>
 </head>
 <body>
@@ -68,6 +84,10 @@ a.btn:active { transform: translateY(0); }
     <div class="buttons">
         <a href="ring-wallet/RingWallet.exe" download class="btn download-btn">RingWallet.exe</a>
         <a href="ring-miner/RingMiner.exe" download class="btn download-btn">RingMiner.exe</a>
+    </div>
+
+    <div class="source-link">
+        <a href="https://github.com/beeping-3/ring" target="_blank">Source Code on GitHub</a>
     </div>
 </div>
 </body>
