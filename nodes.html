@@ -42,7 +42,7 @@ async function loadNodes() {
     const box = document.getElementById('nodeList');
     try {
         const mainNode = 'http://51.75.147.230:30025';
-        const proxyUrl = 'https://corsproxy.io/?' + encodeURIComponent(mainNode + '/peers');
+        const proxyUrl = 'https://proxy.cors.dev/?' + encodeURIComponent(mainNode + '/peers');
         
         const res = await fetch(proxyUrl);
         const data = await res.json();
