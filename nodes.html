@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RING - Live Nodes</title>
+<style>
+body {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    background: #1b1b1d; color: #d8d8dc;
+    max-width: 800px; margin: 40px auto; padding: 0 20px;
+    font-size: 15px; line-height: 1.6;
+}
+h1 { color: #f0f0f2; font-size: 28px; margin-bottom: 8px; }
+p { color: #9a9aa2; margin-bottom: 30px; }
+.node-list {
+    background: #151517; border: 1px solid #2a2a2f; border-radius: 8px;
+    padding: 20px; font-size: 16px; line-height: 2;
+    white-space: pre-wrap; word-break: break-all;
+    user-select: text; cursor: text;
+}
+.node-list span {
+    display: block; padding: 6px 0; border-bottom: 1px solid #232328;
+    color: #6bc48a; font-weight: bold;
+}
+.node-list span:last-child { border-bottom: none; }
+.error { color: #e06b6b; }
+a { color: #9a9aa2; text-decoration: none; display: inline-block; margin-top: 30px; }
+a:hover { color: #f0f0f2; text-decoration: underline; }
+</style>
+</head>
+<body>
+    <h1>RING Public Nodes</h1>
+    <p>Live list of active nodes. Select a URL, copy it (Ctrl+C), and paste it into the "Node URL" field in your wallet or miner.</p>
+    
+    <div class="node-list" id="nodeList">Loading nodes...</div>
+
+    <a href="index.html">← Back to Home</a>
+
+<script>
+async function loadNodes() {
+    const box = document.getElementById('nodeList');
+    try {
+        const res = await fetch('http://51.75.147.230:30025/peers');
+        const data = await res.json();
+        
+        const allNodes = ['http://51.75.147.230:30025', ...data.peers];
+        
+        box.innerHTML = '';
+        for (const node of allNodes) {
+            const span = document.createElement('span');
+            span.textContent = node;
+            box.appendChild(span);
+        }
+    } catch (e) {
+        box.innerHTML = '<span class="error">Failed to load nodes. The main node is unreachable.</span>';
+    }
+}
+
+loadNodes();
+setInterval(loadNodes, 30000);
+</script>
+</body>
+</html>
