@@ -65,6 +65,7 @@ function targetFromDifficulty(d) {
     return max / d;
 }
 function rewardAt(index) {
+    if (typeof index !== 'number' || !Number.isFinite(index) || index < 0) return 0;
     const halvings = Math.floor(index / HALVING_EVERY);
     return Math.floor((GENESIS_REWARD / Math.pow(2, halvings)) * 1e8) / 1e8;
 }
@@ -151,22 +152,6 @@ function verifyTxAgainst(utxo, tx, seen) {
     return null;
 }
 
-function computeFees(txs, upToIndex) {
-    const utxo = utxoFromChain(upToIndex);
-    let fees = 0;
-    for (const tx of txs) {
-        if (tx.type !== 'transfer') continue;
-        let inSum = 0, outSum = 0;
-        for (const inp of tx.inputs) {
-            const key = inp.tx + ':' + inp.index;
-            if (utxo.has(key)) { inSum += utxo.get(key).amount; utxo.get(key).spent = true; }
-        }
-        for (const out of tx.outputs) outSum += out.amount;
-        fees += (inSum - outSum);
-    }
-    return Math.round(fees * 1e8) / 1e8;
-}
-
 function verifyBlock(block, prev) {
     if (!block || typeof block.index !== 'number') return 'bad index';
     if (block.index !== prev.index + 1) return 'bad index';
@@ -225,14 +210,22 @@ function replaceChain(newChain) {
 }
 
 function nextTarget() {
-    if (chain.length < DIFFICULTY_WINDOW + 1) return targetFromHex(chain[chain.length - 1].target);
-    const first = chain[chain.length - DIFFICULTY_WINDOW];
+    if (!chain.length) return targetFromDifficulty(1n);
     const last = chain[chain.length - 1];
+    if (!last || typeof last.target !== 'string' || !/^[0-9a-f]{64}$/.test(last.target)) {
+        return targetFromDifficulty(1n);
+    }
+    if (chain.length < DIFFICULTY_WINDOW + 1) return targetFromHex(last.target);
+    const first = chain[chain.length - DIFFICULTY_WINDOW];
+    if (!first || typeof first.ts !== 'number' || !Number.isFinite(first.ts) ||
+        typeof last.ts !== 'number' || !Number.isFinite(last.ts)) {
+        return targetFromHex(last.target);
+    }
     const elapsed = last.ts - first.ts;
     const expected = TARGET_BLOCK_TIME * DIFFICULTY_WINDOW;
     const lastTarget = targetFromHex(last.target);
     if (elapsed <= 0) return lastTarget;
-    let nt = lastTarget * BigInt(elapsed) / BigInt(expected);
+    let nt = lastTarget * BigInt(Math.floor(elapsed)) / BigInt(expected);
     const maxTarget = targetFromDifficulty(1n);
     if (nt > maxTarget) nt = maxTarget;
     if (nt < 1n) nt = 1n;
@@ -340,24 +333,35 @@ const server = http.createServer(async (req, res) => {
             return send(res, { utxo: address ? all.filter(x => x.address === address) : all });
         }
         if (req.method === 'GET' && p === '/tip') {
-            const tip = chain[chain.length - 1];
-            const nt = nextTarget();
-            return send(res, {
-                index: tip.index, hash: tip.hash, target: tip.target, ts: Date.now(),
-                nextTarget: hexFromTarget(nt), reward: rewardAt(tip.index + 1), height: chain.length - 1
-            });
+            try {
+                if (!chain.length) return send(res, { ok: false, error: 'empty chain' }, 500);
+                const tip = chain[chain.length - 1];
+                const nt = nextTarget();
+                return send(res, {
+                    index: tip.index, hash: tip.hash, target: tip.target, ts: Date.now(),
+                    nextTarget: hexFromTarget(nt), reward: rewardAt(tip.index + 1), height: chain.length - 1
+                });
+            } catch (e) {
+                console.error('[tip]', e && e.stack ? e.stack : e);
+                return send(res, { ok: false, error: String(e && e.message ? e.message : e) }, 500);
+            }
         }
         if (req.method === 'GET' && p === '/stats') {
-            const tip = chain[chain.length - 1];
-            let totalEmitted = 0;
-            for (const b of chain) totalEmitted += b.txs[0].amount;
-            return send(res, {
-                ok: true, height: tip.index, tipHash: tip.hash,
-                target: tip.target, peers: peers.length, mempool: mempool.length,
-                totalEmitted: Math.round(totalEmitted * 1e8) / 1e8,
-                nextReward: rewardAt(tip.index + 1),
-                difficultyWindow: DIFFICULTY_WINDOW, targetBlockTime: TARGET_BLOCK_TIME
-            });
+            try {
+                const tip = chain[chain.length - 1];
+                let totalEmitted = 0;
+                for (const b of chain) totalEmitted += b.txs[0].amount;
+                return send(res, {
+                    ok: true, height: tip.index, tipHash: tip.hash,
+                    target: tip.target, peers: peers.length, mempool: mempool.length,
+                    totalEmitted: Math.round(totalEmitted * 1e8) / 1e8,
+                    nextReward: rewardAt(tip.index + 1),
+                    difficultyWindow: DIFFICULTY_WINDOW, targetBlockTime: TARGET_BLOCK_TIME
+                });
+            } catch (e) {
+                console.error('[stats]', e && e.stack ? e.stack : e);
+                return send(res, { ok: false, error: String(e && e.message ? e.message : e) }, 500);
+            }
         }
         if (req.method === 'POST' && p === '/tx') {
             const { tx } = await body(req);
@@ -407,9 +411,14 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(404);
         res.end('Not found');
     } catch (e) {
-        console.error(e);
-        res.writeHead(500);
-        res.end('Internal Server Error');
+        console.error('[error]', req.method, req.url, e && e.stack ? e.stack : e);
+        res.writeHead(500, {
+            'Content-Type': 'application/json',
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type'
+        });
+        res.end(JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) }));
     }
 });
 
