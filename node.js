@@ -19,7 +19,8 @@ const MEMORY_SIZE = 16 * 1024 * 1024;
 const JUMPS = 1000;
 const MAX_TX_SIZE = 200000;
 const DATA_MAX = 32;
-const FEE_PERCENT = 3;
+const FEE_PER_BYTE = 0.0001;
+const MIN_FEE = 0.0001;
 
 let peers = [];
 let chain = [];
@@ -140,6 +141,14 @@ function balanceOf(address) {
     return Math.round(s * 1e8) / 1e8;
 }
 
+function txSize(tx) {
+    return JSON.stringify(tx).length;
+}
+
+function minFeeFor(tx) {
+    return Math.max(MIN_FEE, Math.round(FEE_PER_BYTE * txSize(tx) * 1e8) / 1e8);
+}
+
 function verifyTxAgainst(utxo, tx, seen) {
     if (!tx || tx.type !== 'transfer') return 'bad tx type';
     if (!Array.isArray(tx.inputs) || !Array.isArray(tx.outputs)) return 'bad tx shape';
@@ -170,6 +179,9 @@ function verifyTxAgainst(utxo, tx, seen) {
     }
     if (outSum > inSum) return 'outputs exceed inputs';
     if (txId(tx) !== tx.id) return 'bad tx id';
+    const fee = Math.round((inSum - outSum) * 1e8) / 1e8;
+    const need = minFeeFor(tx);
+    if (fee < need) return 'fee too low, need ' + need + ' for ' + txSize(tx) + ' bytes';
     return null;
 }
 
@@ -378,7 +390,7 @@ const server = http.createServer(async (req, res) => {
                     totalEmitted: Math.round(totalEmitted * 1e8) / 1e8,
                     nextReward: rewardAt(tip.index + 1),
                     difficultyWindow: DIFFICULTY_WINDOW, targetBlockTime: TARGET_BLOCK_TIME,
-                    feePercent: FEE_PERCENT, dataMax: DATA_MAX
+                    feePerByte: FEE_PER_BYTE, minFee: MIN_FEE, dataMax: DATA_MAX
                 });
             } catch (e) {
                 console.error('[stats]', e && e.stack ? e.stack : e);
@@ -405,7 +417,7 @@ const server = http.createServer(async (req, res) => {
             mempool.push(stored);
             saveMempool();
             broadcastTx(tx);
-            return send(res, { ok: true, accepted: true, fee });
+            return send(res, { ok: true, accepted: true, fee, minFee: minFeeFor(tx), size: txSize(tx) });
         }
         if (req.method === 'POST' && p === '/data') {
             const { txId: id, address } = await body(req);
