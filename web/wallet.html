@@ -279,9 +279,7 @@ async function send() {
 
         for (const x of u.utxo) {
             const parts = x.key.split(':');
-            const utxoKey = parts[0] + ':' + parseInt(parts[1], 10);
-            const proof = await sha256hex(phrase + '|' + utxoKey);
-            inputs.push({ tx: parts[0], index: parseInt(parts[1], 10), proof });
+            inputs.push({ tx: parts[0], index: parseInt(parts[1], 10), proof: phrase });
             sum += x.amount;
 
             let currentSize = 0;
