@@ -1,6 +1,9 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
+using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
@@ -11,8 +14,8 @@ class RingMiner
     const int MEMORY_SIZE = 16 * 1024 * 1024;
     const int JUMPS = 1000;
 
-    static readonly HttpClient http = new HttpClient();
-    static readonly JavaScriptSerializer json = new JavaScriptSerializer();
+    static readonly HttpClient http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+    static readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
     static string node = "http://localhost:3001";
     static string address = "";
 
@@ -80,10 +83,89 @@ class RingMiner
         return mem;
     }
 
+    static string ToJsonArray(List<Dictionary<string, object>> list)
+    {
+        var sb = new StringBuilder("[");
+        for (int i = 0; i < list.Count; i++)
+        {
+            var d = list[i];
+            sb.Append("{");
+            int j = 0;
+            foreach (var kv in d)
+            {
+                sb.Append("\"").Append(kv.Key).Append("\":");
+                if (kv.Value is decimal)
+                    sb.Append(Convert.ToDecimal(kv.Value).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                else if (kv.Value is int || kv.Value is long || kv.Value is double)
+                    sb.Append(kv.Value.ToString());
+                else
+                    sb.Append("\"").Append(kv.Value).Append("\"");
+                
+                if (++j < d.Count) sb.Append(",");
+            }
+            sb.Append("}");
+            if (i < list.Count - 1) sb.Append(",");
+        }
+        sb.Append("]");
+        return sb.ToString();
+    }
+
+    static string BuildTxId(Dictionary<string, object> tx)
+    {
+        var from = tx.ContainsKey("from") && tx["from"] != null ? tx["from"].ToString() : "";
+        var nonce = tx.ContainsKey("nonce") && tx["nonce"] != null ? tx["nonce"].ToString() : "";
+        var inputsStr = tx.ContainsKey("inputs") ? ToJsonArray((List<Dictionary<string, object>>)tx["inputs"]) : "[]";
+        var outputsStr = tx.ContainsKey("outputs") ? ToJsonArray((List<Dictionary<string, object>>)tx["outputs"]) : "[]";
+        var data = tx.ContainsKey("data") && tx["data"] != null ? tx["data"].ToString() : "";
+        var amount = Convert.ToDecimal(tx["amount"]).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return Sha256Hex(tx["type"] + "|" + from + "|" + tx["to"] + "|" + amount + "|" + nonce + "|" + inputsStr + "|" + outputsStr + "|" + data);
+    }
+
     static async Task MineOnce()
     {
         var tip = await GetJson("/tip");
         if (tip == null) { Console.WriteLine("Node unreachable"); return; }
+
+        var mp = await GetJson("/mempool");
+        var utxoResp = await GetJson("/utxo");
+
+        var mempool = new List<Dictionary<string, object>>();
+        if (mp != null && mp.ContainsKey("mempool")) 
+            mempool = ((ArrayList)mp["mempool"]).Cast<Dictionary<string, object>>().ToList();
+        
+        var utxoMap = new Dictionary<string, decimal>();
+        if (utxoResp != null && utxoResp.ContainsKey("utxo"))
+            foreach (Dictionary<string, object> u in (ArrayList)utxoResp["utxo"])
+                utxoMap[u["key"].ToString()] = Convert.ToDecimal(u["amount"]);
+
+        var txs = new List<Dictionary<string, object>>();
+        decimal fees = 0;
+        var spent = new HashSet<string>();
+
+        foreach (var rawTx in mempool)
+        {
+            if (!rawTx.ContainsKey("type") || rawTx["type"].ToString() != "transfer") continue;
+            var inputs = ((ArrayList)rawTx["inputs"]).Cast<Dictionary<string, object>>().ToList();
+            var outputs = ((ArrayList)rawTx["outputs"]).Cast<Dictionary<string, object>>().ToList();
+            
+            bool ok = true;
+            decimal inSum = 0, outSum = 0;
+            
+            foreach (var inp in inputs)
+            {
+                var key = inp["tx"].ToString() + ":" + inp["index"].ToString();
+                if (spent.Contains(key) || !utxoMap.ContainsKey(key)) { ok = false; break; }
+                inSum += utxoMap[key];
+            }
+            if (!ok) continue;
+            foreach (var o in outputs) outSum += Convert.ToDecimal(o["amount"]);
+            
+            foreach (var inp in inputs) spent.Add(inp["tx"].ToString() + ":" + inp["index"].ToString());
+            txs.Add(rawTx);
+            fees += (inSum - outSum);
+        }
+        
+        fees = Math.Round(fees, 8);
 
         long nextIndex = Convert.ToInt64(tip["index"]) + 1;
         var prevHash = tip["hash"].ToString();
@@ -91,18 +173,33 @@ class RingMiner
         decimal reward = Convert.ToDecimal(tip["reward"]);
         long blockTs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-        Console.Title = "RING Miner | height " + (nextIndex - 1) + " | target " + nextTarget.Substring(0, 8) + " | reward " + reward;
+        var coinbase = new Dictionary<string, object>
+        {
+            { "type", "coinbase" },
+            { "to", address },
+            { "amount", Math.Round(reward + fees, 8) },
+            { "id", "" }
+        };
+        coinbase["id"] = BuildTxId(coinbase);
+
+        Console.WriteLine("Building job for block " + nextIndex + " target " + nextTarget.Substring(0, 12) + " reward " + reward + "...");
+        Console.WriteLine("Block includes " + txs.Count + " txs, fees " + fees + ", coinbase " + coinbase["amount"]);
 
         var seedStr = nextIndex + "|" + prevHash + "|" + blockTs + "|" + nextTarget;
         var seed = Sha256Hex(seedStr);
         var seedBytes = HexToBytes(seed);
 
         var mem = BuildMemory(seedBytes);
-        var target = System.Numerics.BigInteger.Parse("0" + nextTarget, System.Globalization.NumberStyles.HexNumber);
+        var target = BigInteger.Parse("0" + nextTarget, System.Globalization.NumberStyles.HexNumber);
+
+        var allTxs = new List<object> { coinbase };
+        foreach (var t in txs) allTxs.Add(t);
+        var txsJson = json.Serialize(allTxs);
 
         long nonce = 0;
         long attempts = 0;
         var start = DateTime.UtcNow;
+        
         while (true)
         {
             attempts++;
@@ -117,25 +214,17 @@ class RingMiner
             int off2 = (int)(idx % (MEMORY_SIZE - 4)) & ~3;
             uint val = ReadU32Be(mem, off2);
             var mh = Sha256Hex(idx.ToString() + "|" + val.ToString());
-            var header = nextIndex + "|" + prevHash + "|" + blockTs + "|" + nextTarget + "|" + nonce + "|" + mh;
+            var header = nextIndex + "|" + prevHash + "|" + blockTs + "|" + nextTarget + "|" + nonce + "|" + mh + "|" + txsJson + "|" + fees.ToString(System.Globalization.CultureInfo.InvariantCulture);
             var blockHash = Sha256Hex(header);
-            if (System.Numerics.BigInteger.Parse("0" + blockHash, System.Globalization.NumberStyles.HexNumber) <= target)
+            
+            if (BigInteger.Parse("0" + blockHash, System.Globalization.NumberStyles.HexNumber) <= target)
             {
                 var elapsed = (DateTime.UtcNow - start).TotalSeconds;
-                var rate = attempts / Math.Max(0.001, elapsed);
-                Console.WriteLine("Found nonce " + nonce + " in " + attempts + " attempts " + elapsed.ToString("F1") + "s (" + rate.ToString("F0") + "/s), hash " + blockHash.Substring(0, 12) + "...");
+                Console.WriteLine("Found nonce " + nonce + " in " + attempts + " attempts, hash " + blockHash.Substring(0, 12) + "...");
 
-                var coinbase = new Dictionary<string, object>();
-                coinbase["type"] = "coinbase";
-                coinbase["to"] = address;
-                coinbase["amount"] = reward;
-                coinbase["id"] = "";
-                var coinbaseIdStr = "coinbase" + "|" + "" + "|" + address + "|" + reward + "|" + "" + "|" + "[]" + "|" + "[]" + "|" + "" + "|" + nextIndex + "|" + prevHash;
-                coinbase["id"] = Sha256Hex(coinbaseIdStr);
-
-                var txs = new List<object>();
-                txs.Add(coinbase);
-                var txsJson = json.Serialize(txs);
+                var blockTxs = new List<object> { coinbase };
+                foreach (var t in txs) blockTxs.Add(t);
+                
                 var block = new Dictionary<string, object>();
                 block["index"] = nextIndex;
                 block["prev"] = prevHash;
@@ -143,16 +232,18 @@ class RingMiner
                 block["target"] = nextTarget;
                 block["nonce"] = nonce;
                 block["memoryHash"] = mh;
-                block["fees"] = 0;
-                block["txs"] = txs;
+                block["fees"] = fees;
+                block["txs"] = blockTxs;
                 block["hash"] = "";
-                var hashStr = nextIndex + "|" + prevHash + "|" + blockTs + "|" + nextTarget + "|" + nonce + "|" + mh + "|" + txsJson + "|" + "0";
+                
+                var finalTxsJson = json.Serialize(blockTxs);
+                var hashStr = nextIndex + "|" + prevHash + "|" + blockTs + "|" + nextTarget + "|" + nonce + "|" + mh + "|" + finalTxsJson + "|" + fees.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 block["hash"] = Sha256Hex(hashStr);
 
                 var wrap = new Dictionary<string, object> { { "block", block } };
                 var r = await PostJson("/block", wrap);
                 if (r != null && r.ContainsKey("ok") && (bool)r["ok"])
-                    Console.WriteLine("Block " + nextIndex + " accepted, reward " + reward);
+                    Console.WriteLine("Block " + nextIndex + " accepted, reward " + coinbase["amount"] + " (fees " + fees + ")");
                 else
                     Console.WriteLine("Block rejected: " + (r != null && r.ContainsKey("error") ? r["error"].ToString() : "no response"));
                 return;
@@ -191,6 +282,10 @@ class RingMiner
 
     static async Task RunAsync()
     {
-        while (true) await MineOnce();
+        while (true) 
+        { 
+            await MineOnce(); 
+            await Task.Delay(1000);
+        }
     }
 }
