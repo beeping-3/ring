@@ -39,7 +39,7 @@ hr { border: none; border-top: 1px solid #2c2c31; margin: 22px 0; }
     overflow-y: auto; white-space: pre-wrap; word-break: break-all;
 }
 #utxo { height: 160px; }
-#history { height: 400px; }
+#history { height: 160px; }
 #history .data { color: #9a9aa2; font-style: italic; }
 .row { display: flex; gap: 8px; }
 .row button { flex: 1; }
@@ -50,10 +50,8 @@ hr { border: none; border-top: 1px solid #2c2c31; margin: 22px 0; }
 </head>
 <body>
 <h1>RING Wallet</h1>
-
 <label>Node URL</label>
 <input type="text" id="nodeUrl" value="http://localhost:3001">
-
 <div class="layout">
     <div>
         <div class="panel">
@@ -82,7 +80,6 @@ hr { border: none; border-top: 1px solid #2c2c31; margin: 22px 0; }
         <button id="sendBtn" onclick="send()">Send</button>
         <div id="sendStatus" class="status"></div>
     </div>
-
     <div>
         <h3>UTXO</h3>
         <div id="utxo" class="scroll-box">no utxo</div>
@@ -94,7 +91,6 @@ hr { border: none; border-top: 1px solid #2c2c31; margin: 22px 0; }
         <div id="history" class="scroll-box">no transfers</div>
     </div>
 </div>
-
 <script>
 let phrase = null, address = null, busy = false;
 let feePerByte = 0.0001, minFee = 0.0001, dataMax = 32;
@@ -112,12 +108,14 @@ async function getJSON(path) {
     try { return await (await fetch(nodeUrl() + path, { signal: AbortSignal.timeout(5000) })).json(); }
     catch (e) { return null; }
 }
+
 async function postJSON(path, body) {
     try {
-        return await (await fetch(nodeUrl() + path, {
+        const r = await fetch(nodeUrl() + path, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body), signal: AbortSignal.timeout(10000)
-        })).json();
+        });
+        return await r.json();
     } catch (e) { return null; }
 }
 
@@ -242,62 +240,98 @@ async function renderHistory() {
     else box.textContent = lines.join('\n');
 }
 
+async function buildTxId(tx) {
+    return await sha256hex(
+        tx.type + '|' + (tx.from || '') + '|' + tx.to + '|' + tx.amount + '|' + (tx.nonce || '') + '|' +
+        JSON.stringify(tx.inputs || []) + '|' + JSON.stringify(tx.outputs || []) + '|' + (tx.data || '')
+    );
+}
+
 async function send() {
     if (busy) return;
     if (!phrase || !address) { setStatus('sendStatus', 'No wallet', 'err'); return; }
     const to = document.getElementById('to').value.trim();
     const amount = parseFloat(document.getElementById('amount').value);
     const data = document.getElementById('dataField').value.trim();
+    
     if (!to || to.length !== 64) { setStatus('sendStatus', 'Bad recipient', 'err'); return; }
     if (!Number.isFinite(amount) || amount <= 0) { setStatus('sendStatus', 'Bad amount', 'err'); return; }
     if (data && (data.length > dataMax || !/^[a-zA-Z0-9]+$/.test(data))) {
         setStatus('sendStatus', 'Data: max ' + dataMax + ' chars, a-z A-Z 0-9 only', 'err'); return;
     }
+    
     busy = true;
     document.getElementById('sendBtn').disabled = true;
     setStatus('sendStatus', 'Sending...', '');
+    
     try {
         const u = await getJSON('/utxo?address=' + encodeURIComponent(address));
         if (!u || !Array.isArray(u.utxo) || !u.utxo.length) { setStatus('sendStatus', 'No UTXO', 'err'); return; }
-        const draft = { type: 'transfer', inputs: [], outputs: [{ address: to, amount }], data: data || undefined };
-        const draftSize = JSON.stringify(draft).length;
-        const fee = Math.max(minFee, Math.round(feePerByte * draftSize * 1e8) / 1e8);
-        const total = amount + fee;
-        const inputs = [];
+
+        const changePhrase = randomPhrase();
+        const changeAddress = await sha256hex(changePhrase);
+
+        let inputs = [];
         let sum = 0;
+        let tx = null;
+        let fee = 0;
+        let change = 0;
+
         for (const x of u.utxo) {
             const parts = x.key.split(':');
             inputs.push({ tx: parts[0], index: parseInt(parts[1], 10), phrase });
             sum += x.amount;
-            if (sum >= total) break;
+
+            let currentSize = 0;
+            let iterations = 0;
+            
+            while (iterations < 5) {
+                iterations++;
+                const changeOut = change > 0 ? [{ address: changeAddress, amount: change }] : [];
+                tx = { 
+                    type: 'transfer', 
+                    inputs: inputs.slice(), 
+                    outputs: [{ address: to, amount }].concat(changeOut), 
+                    id: '', 
+                    data: data || undefined 
+                };
+                
+                tx.id = await buildTxId(tx);
+                const size = JSON.stringify(tx).length;
+                const targetFee = Math.max(minFee, Math.round(feePerByte * size * 1e8) / 1e8);
+                
+                if (targetFee === fee && change >= 0 && currentSize === size) break;
+                
+                fee = targetFee;
+                currentSize = size;
+                change = Math.round((sum - amount - fee) * 1e8) / 1e8;
+            }
+
+            if (sum >= amount + fee) break;
         }
-        if (sum < total) { setStatus('sendStatus', 'Insufficient funds (need ' + total + ' incl. fee)', 'err'); return; }
-        const change = Math.round((sum - amount - fee) * 1e8) / 1e8;
-        const outputs = [{ address: to, amount }];
-        let changePhrase = null, changeAddress = null;
-        if (change > 0) {
-            changePhrase = randomPhrase();
-            changeAddress = await sha256hex(changePhrase);
-            outputs.push({ address: changeAddress, amount: change });
+
+        if (!tx || change < 0 || sum < amount + fee) {
+            setStatus('sendStatus', 'Insufficient funds (need ' + (amount + fee) + ')', 'err');
+            return;
         }
-        const tx = { type: 'transfer', inputs, outputs, id: '', data: data || undefined };
-        tx.id = await sha256hex(
-            tx.type + '|' + (tx.from || '') + '|' + tx.to + '|' + tx.amount + '|' + (tx.nonce || '') + '|' +
-            JSON.stringify(tx.inputs) + '|' + JSON.stringify(tx.outputs) + '|' + (tx.data || '')
-        );
+
         const r = await postJSON('/tx', { tx });
         if (!r) { setStatus('sendStatus', 'Node unreachable', 'err'); return; }
         if (!r.ok) { setStatus('sendStatus', 'Rejected: ' + r.error, 'err'); return; }
+        
         setStatus('sendStatus', 'Sent, fee ' + (r.fee || fee) + ', size ' + (r.size || '?') + ' bytes', 'ok');
-        if (changePhrase) {
+        
+        if (change > 0) {
             phrase = changePhrase;
             address = changeAddress;
             document.getElementById('addr').textContent = address;
-            alert('CHANGE ADDRESS (new secret phrase, save it):\n\n' + changePhrase + '\n\nAddress: ' + changeAddress);
+            alert('CHANGE ADDRESS (new secret phrase, save it):\n\n' + changePhrase + '\n\nAddress: ' + changeAddress + '\n\nAmount: ' + change);
         }
+        
         document.getElementById('amount').value = '';
         document.getElementById('dataField').value = '';
         refresh();
+        
     } finally {
         busy = false;
         document.getElementById('sendBtn').disabled = false;
