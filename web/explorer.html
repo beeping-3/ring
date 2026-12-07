@@ -299,18 +299,21 @@ async function renderTx(txid) {
         inputsRows = '<div class="row"><span>coinbase</span><span>—</span></div>';
     } else {
         for (const inp of found.inputs) {
-            inputsRows += '<div class="row"><span class="mono">' + inp.tx + ':' + inp.index + '</span><span class="mono">hidden</span></div>';
+            const key = inp.tx + ':' + inp.index;
+            const proofShort = inp.proof ? inp.proof.slice(0, 16) + '…' : '—';
+            inputsRows += '<div class="row"><span class="mono">' + key + '</span><span class="mono" title="' + (inp.proof || '') + '">' + proofShort + '</span></div>';
         }
     }
     for (const o of (found.outputs || [])) {
         outputsRows += '<div class="row"><span class="mono">' + o.address + '</span><span>+' + fmt(o.amount) + '</span></div>';
     }
+    const dataLabel = found.data ? 'present (visible to recipient only)' : '—';
     document.getElementById('main').innerHTML =
         '<div class="card">' +
         '<div class="row"><span>Txid</span><span class="mono">' + found.id + '</span></div>' +
         '<div class="row"><span>Type</span><span>' + found.type + '</span></div>' +
         '<div class="row"><span>Status</span><span>' + (inMempool ? 'in mempool' : 'confirmed in block #' + blockIdx) + '</span></div>' +
-        '<div class="row"><span>Data</span><span>' + (found.data ? 'encrypted (visible to recipient only)' : '—') + '</span></div>' +
+        '<div class="row"><span>Data</span><span>' + dataLabel + '</span></div>' +
         '</div>' +
         '<div class="two">' +
         '<div class="section"><h3>Inputs</h3><div class="card">' + (inputsRows || '<div class="empty">none</div>') + '</div></div>' +
@@ -322,7 +325,7 @@ async function renderAddress(addr) {
     const bal = await getJSON('/balance?address=' + encodeURIComponent(addr));
     const utxo = await getJSON('/utxo?address=' + encodeURIComponent(addr));
     const c = await getJSON('/chain');
-    if (!bal || !bal.success) { document.getElementById('main').innerHTML = '<div class="card empty">address not found</div>'; return; }
+    if (!bal || bal.balance === undefined) { document.getElementById('main').innerHTML = '<div class="card empty">address not found</div>'; return; }
     let utxoRows = '';
     if (utxo && utxo.utxo && utxo.utxo.length) {
         for (const u of utxo.utxo) utxoRows += '<div class="row"><span class="mono">' + u.key + '</span><span>+' + fmt(u.amount) + '</span></div>';
