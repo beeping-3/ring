@@ -152,23 +152,8 @@ function utxoFromChain(upToIndex) {
     return utxo;
 }
 
-function utxoWithMempool() {
-    const utxo = utxoFromChain();
-    for (const tx of mempool) {
-        if (!tx || tx.type !== 'transfer') continue;
-        for (const inp of tx.inputs || []) {
-            const key = inp.tx + ':' + inp.index;
-            if (utxo.has(key)) utxo.get(key).spent = true;
-        }
-        for (let i = 0; i < (tx.outputs || []).length; i++) {
-            utxo.set(tx.id + ':' + i, { address: tx.outputs[i].address, amount: tx.outputs[i].amount, spent: false });
-        }
-    }
-    return utxo;
-}
-
 function balanceOf(address) {
-    const utxo = utxoWithMempool();
+    const utxo = utxoFromChain();
     let s = 0;
     for (const [, v] of utxo) if (!v.spent && v.address === address) s += v.amount;
     return Math.round(s * 1e8) / 1e8;
@@ -402,7 +387,7 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'GET' && p === '/utxo') {
             const address = u.searchParams.get('address');
             const all = [];
-            const utxo = utxoWithMempool();
+            const utxo = utxoFromChain();
             for (const [key, v] of utxo) if (!v.spent) all.push({ key, address: v.address, amount: v.amount });
             return send(res, { utxo: address ? all.filter(x => x.address === address) : all });
         }
@@ -442,7 +427,7 @@ const server = http.createServer(async (req, res) => {
             const { tx } = await body(req);
             if (!tx) return send(res, { ok: false, error: 'no tx' }, 400);
             if (mempool.find(t => t.id === tx.id)) return send(res, { ok: true, duplicate: true });
-            const utxo = utxoWithMempool();
+            const utxo = utxoFromChain();
             const seen = new Set();
             const e = verifyTxAgainst(utxo, tx, seen);
             if (e) { log('tx rejected', tx.id ? tx.id.slice(0, 12) : '?', e); return send(res, { ok: false, error: e }, 400); }
