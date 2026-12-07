@@ -8,8 +8,8 @@ if (!PORT) { console.log('Usage: node node.js <port> [peer-url]'); process.exit(
 
 const PEERS_FILE = path.join(__dirname, 'peers.json');
 const CHAIN_FILE = path.join(__dirname, 'chain.jsonl');
-const MEMPOOL_FILE = path.join(__dirname, 'mempool.json');
-const DATA_FILE = path.join(__dirname, 'data.json');
+const MEMPOOL_FILE = path.join(__dirname, 'mempool.jsonl');
+const DATA_FILE = path.join(__dirname, 'data.jsonl');
 
 const GENESIS_REWARD = 30;
 const HALVING_EVERY = 100000;
@@ -45,6 +45,16 @@ function saveJSON(file, obj) {
     fs.renameSync(file + '.tmp', file);
 }
 
+function loadJSONL(file) {
+    const out = [];
+    if (!fs.existsSync(file)) return out;
+    try {
+        const lines = fs.readFileSync(file, 'utf8').split('\n');
+        for (const line of lines) if (line.trim()) out.push(JSON.parse(line));
+    } catch (e) { err('jsonl load error', file, e.message); }
+    return out;
+}
+
 function normPeer(p) {
     if (typeof p !== 'string') return null;
     p = p.trim().replace(/\/+$/, '');
@@ -62,12 +72,8 @@ function savePeers() { saveJSON(PEERS_FILE, peers); }
 
 function loadChain() {
     chain = [];
-    if (fs.existsSync(CHAIN_FILE)) {
-        try {
-            const lines = fs.readFileSync(CHAIN_FILE, 'utf8').split('\n');
-            for (const line of lines) if (line.trim()) chain.push(JSON.parse(line));
-        } catch (e) { err('chain file corrupted, starting fresh', e.message); }
-    }
+    const lines = loadJSONL(CHAIN_FILE);
+    for (const obj of lines) chain.push(obj);
     if (!chain.length) { chain = [genesisBlock()]; saveChain(); }
 }
 function saveChain() {
@@ -76,10 +82,41 @@ function saveChain() {
     fs.renameSync(CHAIN_FILE + '.tmp', CHAIN_FILE);
 }
 
-function loadMempool() { mempool = loadJSON(MEMPOOL_FILE, []); if (!Array.isArray(mempool)) mempool = []; }
-function saveMempool() { saveJSON(MEMPOOL_FILE, mempool); }
-function loadData() { dataStore = loadJSON(DATA_FILE, {}); if (typeof dataStore !== 'object' || !dataStore) dataStore = {}; }
-function saveData() { saveJSON(DATA_FILE, dataStore); }
+function loadMempool() {
+    mempool = loadJSONL(MEMPOOL_FILE);
+    if (!Array.isArray(mempool)) mempool = [];
+}
+function saveMempool() {
+    if (!mempool.length) {
+        if (fs.existsSync(MEMPOOL_FILE)) fs.unlinkSync(MEMPOOL_FILE);
+        return;
+    }
+    const lines = mempool.map(t => JSON.stringify(t)).join('\n');
+    fs.writeFileSync(MEMPOOL_FILE + '.tmp', lines + '\n');
+    fs.renameSync(MEMPOOL_FILE + '.tmp', MEMPOOL_FILE);
+}
+
+function loadData() {
+    dataStore = {};
+    const lines = loadJSONL(DATA_FILE);
+    for (const obj of lines) {
+        if (obj && obj.id) dataStore[obj.id] = obj.data;
+    }
+}
+function saveData() {
+    const ids = Object.keys(dataStore);
+    if (!ids.length) {
+        if (fs.existsSync(DATA_FILE)) fs.unlinkSync(DATA_FILE);
+        return;
+    }
+    const lines = ids.map(id => JSON.stringify({ id, data: dataStore[id] })).join('\n');
+    fs.writeFileSync(DATA_FILE + '.tmp', lines + '\n');
+    fs.renameSync(DATA_FILE + '.tmp', DATA_FILE);
+}
+function appendData(id, data) {
+    fs.appendFileSync(DATA_FILE, JSON.stringify({ id, data }) + '\n');
+    dataStore[id] = data;
+}
 
 function blockHash(b) {
     return sha256hex(Buffer.from(
@@ -177,9 +214,10 @@ function verifyTxAgainst(utxo, tx, seen) {
         if (u.spent) return 'utxo already spent ' + key;
         if (seen.has(key)) return 'double spend ' + key;
         seen.add(key);
-        const phrase = inp.phrase;
-        if (typeof phrase !== 'string' || phrase.length < 16) return 'bad phrase';
-        if (sha256hex(Buffer.from(phrase)) !== u.address) return 'phrase mismatch ' + key;
+        const proof = inp.proof;
+        if (typeof proof !== 'string' || proof.length !== 64) return 'bad proof';
+        const expected = sha256hex(Buffer.from(proof + '|' + key));
+        if (expected !== u.address) return 'proof mismatch ' + key;
         inSum += u.amount;
         u.spent = true;
     }
@@ -438,7 +476,7 @@ const server = http.createServer(async (req, res) => {
             }
             for (const out of tx.outputs) outSum += out.amount;
             const fee = Math.round((inSum - outSum) * 1e8) / 1e8;
-            if (tx.data) { dataStore[tx.id] = tx.data; saveData(); }
+            if (tx.data) appendData(tx.id, tx.data);
             mempool.push(tx);
             saveMempool();
             log('tx accepted', tx.id.slice(0, 12), 'fee', fee, 'size', txSize(tx));
@@ -463,7 +501,7 @@ const server = http.createServer(async (req, res) => {
             const tip = chain[chain.length - 1];
             
             for (const t of block.txs) {
-                if (t.data) dataStore[t.id] = t.data;
+                if (t.data && !dataStore[t.id]) appendData(t.id, t.data);
             }
             const incoming = block;
 
@@ -472,7 +510,6 @@ const server = http.createServer(async (req, res) => {
                 const e = verifyBlock(incoming, tip, utxo);
                 if (e) { log('block rejected', incoming.index, e); return send(res, { ok: false, error: e }, 400); }
                 chain.push(incoming);
-                saveData();
                 saveChain();
                 mempool = mempool.filter(t => !incoming.txs.some(bt => bt.id === t.id));
                 saveMempool();
@@ -489,7 +526,6 @@ const server = http.createServer(async (req, res) => {
                     const e = verifyBlock(incoming, tip2, utxo);
                     if (e) { log('block rejected after sync', incoming.index, e); return send(res, { ok: false, error: e }, 400); }
                     chain.push(incoming);
-                    saveData();
                     saveChain();
                     mempool = mempool.filter(t => !incoming.txs.some(bt => bt.id === t.id));
                     saveMempool();
