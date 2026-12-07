@@ -21,6 +21,8 @@ const MAX_TX_SIZE = 200000;
 const DATA_MAX = 32;
 const FEE_PER_BYTE = 0.0001;
 const MIN_FEE = 0.0001;
+const SYNC_INTERVAL = 15000;
+const FETCH_TIMEOUT = 30000;
 
 let peers = [];
 let chain = [];
@@ -29,6 +31,8 @@ let dataStore = {};
 
 function sha256(buf) { return crypto.createHash('sha256').update(buf).digest(); }
 function sha256hex(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
+function log(...a) { console.log(new Date().toISOString(), ...a); }
+function err(...a) { console.error(new Date().toISOString(), 'ERROR', ...a); }
 
 function loadJSON(file, def) {
     if (fs.existsSync(file)) {
@@ -41,7 +45,19 @@ function saveJSON(file, obj) {
     fs.renameSync(file + '.tmp', file);
 }
 
-function loadPeers() { peers = loadJSON(PEERS_FILE, []); if (!Array.isArray(peers)) peers = []; }
+function normPeer(p) {
+    if (typeof p !== 'string') return null;
+    p = p.trim().replace(/\/+$/, '');
+    if (!/^https?:\/\/[^\s]+$/.test(p)) return null;
+    return p;
+}
+
+function loadPeers() {
+    peers = loadJSON(PEERS_FILE, []);
+    if (!Array.isArray(peers)) peers = [];
+    peers = peers.map(normPeer).filter(Boolean).filter(p => p !== selfUrl());
+    peers = Array.from(new Set(peers));
+}
 function savePeers() { saveJSON(PEERS_FILE, peers); }
 
 function loadChain() {
@@ -49,12 +65,8 @@ function loadChain() {
     if (fs.existsSync(CHAIN_FILE)) {
         try {
             const lines = fs.readFileSync(CHAIN_FILE, 'utf8').split('\n');
-            for (const line of lines) {
-                if (line.trim()) chain.push(JSON.parse(line));
-            }
-        } catch (e) {
-            console.error('Chain file corrupted, starting fresh');
-        }
+            for (const line of lines) if (line.trim()) chain.push(JSON.parse(line));
+        } catch (e) { err('chain file corrupted, starting fresh', e.message); }
     }
     if (!chain.length) { chain = [genesisBlock()]; saveChain(); }
 }
@@ -75,9 +87,7 @@ function stripTxData(tx) {
     if (copy.data) { dataStore[copy.id] = copy.data; delete copy.data; }
     return copy;
 }
-function stripChainData(c) {
-    return c.map(b => Object.assign({}, b, { txs: b.txs.map(stripTxData) }));
-}
+function stripChainData(c) { return c.map(b => Object.assign({}, b, { txs: b.txs.map(stripTxData) })); }
 
 function blockHash(b) {
     return sha256hex(Buffer.from(
@@ -157,22 +167,15 @@ function balanceOf(address) {
     return Math.round(s * 1e8) / 1e8;
 }
 
-function txSize(tx) {
-    return JSON.stringify(tx).length;
-}
-
-function minFeeFor(tx) {
-    return Math.max(MIN_FEE, Math.round(FEE_PER_BYTE * txSize(tx) * 1e8) / 1e8);
-}
+function txSize(tx) { return JSON.stringify(tx).length; }
+function minFeeFor(tx) { return Math.max(MIN_FEE, Math.round(FEE_PER_BYTE * txSize(tx) * 1e8) / 1e8); }
 
 function verifyTxAgainst(utxo, tx, seen) {
     if (!tx || tx.type !== 'transfer') return 'bad tx type';
     if (!Array.isArray(tx.inputs) || !Array.isArray(tx.outputs)) return 'bad tx shape';
     if (!tx.inputs.length || !tx.outputs.length) return 'empty inputs/outputs';
     if (tx.data !== undefined && tx.data !== null && tx.data !== '') {
-        if (typeof tx.data !== 'string' || tx.data.length > DATA_MAX || !/^[a-zA-Z0-9]+$/.test(tx.data)) {
-            return 'bad data';
-        }
+        if (typeof tx.data !== 'string' || tx.data.length > DATA_MAX || !/^[a-zA-Z0-9]+$/.test(tx.data)) return 'bad data';
     }
     let inSum = 0, outSum = 0;
     for (const inp of tx.inputs) {
@@ -201,7 +204,7 @@ function verifyTxAgainst(utxo, tx, seen) {
     return null;
 }
 
-function verifyBlock(block, prev) {
+function verifyBlock(block, prev, utxo) {
     if (!block || typeof block.index !== 'number') return 'bad index';
     if (block.index !== prev.index + 1) return 'bad index';
     if (block.prev !== prev.hash) return 'bad prev';
@@ -217,40 +220,44 @@ function verifyBlock(block, prev) {
     const h = BigInt('0x' + block.hash);
     const t = targetFromHex(block.target);
     if (h > t) return 'hash above target';
-    const utxo = utxoFromChain(block.index);
+    const localUtxo = new Map();
+    for (const [k, v] of utxo) localUtxo.set(k, { address: v.address, amount: v.amount, spent: v.spent });
     const seen = new Set();
     let fees = 0;
     for (let i = 1; i < block.txs.length; i++) {
         const tx = block.txs[i];
-        const err = verifyTxAgainst(utxo, tx, seen);
-        if (err) return err;
+        const e = verifyTxAgainst(localUtxo, tx, seen);
+        if (e) return e;
         let inSum = 0, outSum = 0;
         for (const inp of tx.inputs) {
             const key = inp.tx + ':' + inp.index;
-            if (utxo.has(key)) inSum += utxo.get(key).amount;
+            if (localUtxo.has(key)) inSum += localUtxo.get(key).amount;
         }
         for (const out of tx.outputs) outSum += out.amount;
         fees += (inSum - outSum);
     }
     fees = Math.round(fees * 1e8) / 1e8;
     if (fees !== block.fees) return 'fees mismatch';
+    for (const [k, v] of localUtxo) utxo.set(k, v);
     return null;
 }
 
 function validateChain(c) {
     if (!Array.isArray(c) || !c.length) return 'empty';
     if (c[0].index !== 0 || c[0].hash !== blockHash(c[0])) return 'bad genesis';
+    let utxo = new Map();
+    utxo.set(c[0].txs[0].id + ':0', { address: c[0].txs[0].to, amount: c[0].txs[0].amount, spent: false });
     for (let i = 1; i < c.length; i++) {
-        const err = verifyBlock(c[i], c[i - 1]);
-        if (err) return 'block ' + i + ': ' + err;
+        const e = verifyBlock(c[i], c[i - 1], utxo);
+        if (e) return 'block ' + i + ': ' + e;
     }
     return null;
 }
 
 function replaceChain(newChain) {
     if (!Array.isArray(newChain) || newChain.length <= chain.length) return { ok: false, error: 'not longer' };
-    const err = validateChain(newChain);
-    if (err) return { ok: false, error: err };
+    const e = validateChain(newChain);
+    if (e) return { ok: false, error: e };
     chain = newChain;
     saveChain();
     mempool = [];
@@ -261,15 +268,11 @@ function replaceChain(newChain) {
 function nextTarget() {
     if (!chain.length) return targetFromDifficulty(1n);
     const last = chain[chain.length - 1];
-    if (!last || typeof last.target !== 'string' || !/^[0-9a-f]{64}$/.test(last.target)) {
-        return targetFromDifficulty(1n);
-    }
+    if (!last || typeof last.target !== 'string' || !/^[0-9a-f]{64}$/.test(last.target)) return targetFromDifficulty(1n);
     if (chain.length < DIFFICULTY_WINDOW + 1) return targetFromHex(last.target);
     const first = chain[chain.length - DIFFICULTY_WINDOW];
     if (!first || typeof first.ts !== 'number' || !Number.isFinite(first.ts) ||
-        typeof last.ts !== 'number' || !Number.isFinite(last.ts)) {
-        return targetFromHex(last.target);
-    }
+        typeof last.ts !== 'number' || !Number.isFinite(last.ts)) return targetFromHex(last.target);
     const elapsed = last.ts - first.ts;
     const expected = TARGET_BLOCK_TIME * DIFFICULTY_WINDOW;
     const lastTarget = targetFromHex(last.target);
@@ -285,7 +288,7 @@ function selfUrl() { return 'http://localhost:' + PORT; }
 
 async function fetchJSON(url, opts) {
     try {
-        const r = await fetch(url, Object.assign({ signal: AbortSignal.timeout(5000) }, opts || {}));
+        const r = await fetch(url, Object.assign({ signal: AbortSignal.timeout(FETCH_TIMEOUT) }, opts || {}));
         return await r.json();
     } catch (e) { return null; }
 }
@@ -294,15 +297,22 @@ async function syncWithPeers() {
     for (const peer of peers.slice()) {
         try {
             const remote = await fetchJSON(peer + '/chain');
-            if (remote && Array.isArray(remote.chain) && remote.chain.length > chain.length) {
-                const r = replaceChain(remote.chain);
-                if (r.ok) console.log(`[sync] chain replaced from ${peer}, height ${chain.length - 1}`);
-                else console.log(`[sync] reject from ${peer}: ${r.error}`);
-            }
+            if (!remote || !Array.isArray(remote.chain)) { err('sync', peer, 'no chain'); continue; }
+            if (remote.chain.length <= chain.length) continue;
+            log('sync', peer, 'remote height', remote.chain.length - 1, 'local', chain.length - 1, 'validating...');
+            const r = replaceChain(remote.chain);
+            if (r.ok) log('sync', peer, 'chain replaced, height', chain.length - 1);
+            else err('sync', peer, 'rejected:', r.error);
+        } catch (e) { err('sync', peer, 'exception:', e.message); }
+        try {
             const rp = await fetchJSON(peer + '/peers');
             if (rp && Array.isArray(rp.peers)) {
-                for (const p of rp.peers) if (p !== selfUrl() && !peers.includes(p)) peers.push(p);
-                savePeers();
+                let changed = false;
+                for (const p of rp.peers) {
+                    const n = normPeer(p);
+                    if (n && n !== selfUrl() && !peers.includes(n)) { peers.push(n); changed = true; }
+                }
+                if (changed) savePeers();
             }
         } catch (e) {}
     }
@@ -312,8 +322,11 @@ function broadcastBlock(block) {
     for (const peer of peers) {
         fetch(peer + '/block', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ block })
-        }).catch(() => {});
+            body: JSON.stringify({ block }), signal: AbortSignal.timeout(FETCH_TIMEOUT)
+        }).then(r => r.json()).then(r => {
+            if (r && r.ok) log('broadcast block', block.index, '->', peer, 'accepted');
+            else log('broadcast block', block.index, '->', peer, 'rejected:', r ? r.error : 'no response');
+        }).catch(e => log('broadcast block', block.index, '->', peer, 'failed:', e.message));
     }
 }
 
@@ -321,8 +334,10 @@ function broadcastTx(tx) {
     for (const peer of peers) {
         fetch(peer + '/tx', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ tx })
-        }).catch(() => {});
+            body: JSON.stringify({ tx }), signal: AbortSignal.timeout(FETCH_TIMEOUT)
+        }).then(r => r.json()).then(r => {
+            if (r && r.ok) log('broadcast tx', tx.id.slice(0, 12), '->', peer, 'accepted');
+        }).catch(e => {});
     }
 }
 
@@ -364,9 +379,11 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'GET' && p === '/peers') return send(res, { peers });
         if (req.method === 'POST' && p === '/peers') {
             const { peer } = await body(req);
-            if (typeof peer === 'string' && /^https?:\/\//.test(peer) && peer !== selfUrl() && !peers.includes(peer)) {
-                peers.push(peer);
+            const n = normPeer(peer);
+            if (n && n !== selfUrl() && !peers.includes(n)) {
+                peers.push(n);
                 savePeers();
+                log('peer added', n);
             }
             return send(res, { ok: true, peers });
         }
@@ -391,8 +408,8 @@ const server = http.createServer(async (req, res) => {
                     nextTarget: hexFromTarget(nt), reward: rewardAt(tip.index + 1), height: chain.length - 1
                 });
             } catch (e) {
-                console.error('[tip]', e && e.stack ? e.stack : e);
-                return send(res, { ok: false, error: String(e && e.message ? e.message : e) }, 500);
+                err('tip', e.message);
+                return send(res, { ok: false, error: String(e.message || e) }, 500);
             }
         }
         if (req.method === 'GET' && p === '/stats') {
@@ -409,8 +426,8 @@ const server = http.createServer(async (req, res) => {
                     feePerByte: FEE_PER_BYTE, minFee: MIN_FEE, dataMax: DATA_MAX
                 });
             } catch (e) {
-                console.error('[stats]', e && e.stack ? e.stack : e);
-                return send(res, { ok: false, error: String(e && e.message ? e.message : e) }, 500);
+                err('stats', e.message);
+                return send(res, { ok: false, error: String(e.message || e) }, 500);
             }
         }
         if (req.method === 'POST' && p === '/tx') {
@@ -419,8 +436,8 @@ const server = http.createServer(async (req, res) => {
             if (mempool.find(t => t.id === tx.id)) return send(res, { ok: true, duplicate: true });
             const utxo = utxoFromChain();
             const seen = new Set();
-            const err = verifyTxAgainst(utxo, tx, seen);
-            if (err) return send(res, { ok: false, error: err }, 400);
+            const e = verifyTxAgainst(utxo, tx, seen);
+            if (e) { log('tx rejected', tx.id ? tx.id.slice(0, 12) : '?', e); return send(res, { ok: false, error: e }, 400); }
             let inSum = 0, outSum = 0;
             for (const inp of tx.inputs) {
                 const key = inp.tx + ':' + inp.index;
@@ -432,6 +449,7 @@ const server = http.createServer(async (req, res) => {
             if (tx.data) saveData();
             mempool.push(stored);
             saveMempool();
+            log('tx accepted', tx.id.slice(0, 12), 'fee', fee, 'size', txSize(tx));
             broadcastTx(tx);
             return send(res, { ok: true, accepted: true, fee, minFee: minFeeFor(tx), size: txSize(tx) });
         }
@@ -457,39 +475,44 @@ const server = http.createServer(async (req, res) => {
                 return copy;
             }) });
             if (incoming.index === tip.index + 1) {
-                const err = verifyBlock(incoming, tip);
-                if (err) return send(res, { ok: false, error: err }, 400);
+                const utxo = utxoFromChain();
+                const e = verifyBlock(incoming, tip, utxo);
+                if (e) { log('block rejected', incoming.index, e); return send(res, { ok: false, error: e }, 400); }
                 chain.push(incoming);
                 saveData();
                 saveChain();
                 mempool = mempool.filter(t => !incoming.txs.some(bt => bt.id === t.id));
                 saveMempool();
-                console.log(`[block] ${incoming.index} ${incoming.hash.slice(0, 12)} txs=${incoming.txs.length} fees=${incoming.fees}`);
+                log('block accepted', incoming.index, incoming.hash.slice(0, 12), 'txs', incoming.txs.length, 'fees', incoming.fees);
                 broadcastBlock(incoming);
                 return send(res, { ok: true, accepted: true });
             }
             if (incoming.index > tip.index + 1) {
+                log('block out of order', incoming.index, 'local tip', tip.index, 'syncing...');
                 await syncWithPeers();
                 const tip2 = chain[chain.length - 1];
                 if (incoming.index === tip2.index + 1) {
-                    const err = verifyBlock(incoming, tip2);
-                    if (err) return send(res, { ok: false, error: err }, 400);
+                    const utxo = utxoFromChain();
+                    const e = verifyBlock(incoming, tip2, utxo);
+                    if (e) { log('block rejected after sync', incoming.index, e); return send(res, { ok: false, error: e }, 400); }
                     chain.push(incoming);
                     saveData();
                     saveChain();
                     mempool = mempool.filter(t => !incoming.txs.some(bt => bt.id === t.id));
                     saveMempool();
+                    log('block accepted after sync', incoming.index, incoming.hash.slice(0, 12));
                     broadcastBlock(incoming);
                     return send(res, { ok: true, accepted: true });
                 }
             }
+            log('block stale', incoming.index, 'local tip', chain[chain.length - 1].index);
             return send(res, { ok: false, error: 'stale block' }, 400);
         }
         if (req.method === 'GET' && p === '/mempool') return send(res, { mempool: mempool.map(stripTxData) });
         res.writeHead(404);
         res.end('Not found');
     } catch (e) {
-        console.error('[error]', req.method, req.url, e && e.stack ? e.stack : e);
+        err(req.method, req.url, e && e.stack ? e.stack : e);
         res.writeHead(500, {
             'Content-Type': 'application/json',
             'Access-Control-Allow-Origin': '*',
@@ -505,12 +528,12 @@ loadChain();
 loadMempool();
 loadData();
 if (process.argv[3]) {
-    const p = process.argv[3].replace(/\/+$/, '');
-    if (p !== selfUrl() && !peers.includes(p)) { peers.push(p); savePeers(); }
+    const n = normPeer(process.argv[3]);
+    if (n && n !== selfUrl() && !peers.includes(n)) { peers.push(n); savePeers(); log('bootstrap peer', n); }
 }
 
 server.listen(PORT, () => {
-    console.log(`node on ${PORT}, height ${chain.length - 1}, peers ${peers.length}, mempool ${mempool.length}`);
+    log('node on', PORT, 'height', chain.length - 1, 'peers', peers.length, 'mempool', mempool.length);
     syncWithPeers();
-    setInterval(syncWithPeers, 60000);
+    setInterval(syncWithPeers, SYNC_INTERVAL);
 });
