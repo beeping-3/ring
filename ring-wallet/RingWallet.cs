@@ -1,36 +1,33 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 public class RingWallet : Form
 {
-    static readonly HttpClient http = new HttpClient();
-    static readonly JavaScriptSerializer json = new JavaScriptSerializer();
+    static readonly HttpClient http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+    static readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+    
     static string node = "http://localhost:3001";
-    static string phrase = null;
-    static string address = null;
+    static string phrase = null, address = null;
+    static bool busy = false;
 
     TextBox txtNode, txtAddress, txtBalance, txtTo, txtAmount, txtData, txtStatus;
     RichTextBox txtUtxo, txtHistory;
-    Button btnNew, btnRefresh, btnExport, btnImport, btnSend, btnSortAsc, btnSortDesc;
-    bool sortAsc = false;
-
-    const int LEFT_X = 12;
-    const int LEFT_W = 420;
-    const int RIGHT_X = 448;
-    const int RIGHT_W = 540;
 
     public RingWallet()
     {
         Text = "RING Wallet";
-        ClientSize = new Size(1000, 660);
+        ClientSize = new Size(1000, 620);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
@@ -39,133 +36,82 @@ public class RingWallet : Form
         Font = new Font("Consolas", 9f);
 
         int y = 12;
-
-        AddLabel("Node URL", LEFT_X, y);
-        txtNode = AddText(node, LEFT_X, y + 18, LEFT_W);
+        AddLabel("Node URL", 12, y); txtNode = AddText(node, 12, y + 18, 420);
+        y += 48;
+        AddLabel("Address", 12, y); txtAddress = AddText("", 12, y + 18, 420, true);
+        y += 48;
+        AddLabel("Balance", 12, y); txtBalance = AddText("0", 12, y + 18, 200, true);
         y += 48;
 
-        AddLabel("Address", LEFT_X, y);
-        txtAddress = AddText("", LEFT_X, y + 18, LEFT_W, true);
-        y += 48;
-
-        AddLabel("Balance", LEFT_X, y);
-        txtBalance = AddText("0", LEFT_X, y + 18, 200, true);
-        y += 48;
-
-        btnNew = AddButton("New wallet", LEFT_X, y, 110);
-        btnRefresh = AddButton("Refresh", LEFT_X + 116, y, 90);
-        btnExport = AddButton("Export .ring", LEFT_X + 212, y, 100);
-        btnImport = AddButton("Import .ring", LEFT_X + 318, y, 100);
-        btnNew.Click += delegate { NewWallet(); };
-        btnRefresh.Click += delegate { RefreshAllAsync(); };
-        btnExport.Click += delegate { ExportWallet(); };
-        btnImport.Click += delegate { ImportWallet(); };
+        AddButton("New wallet", 12, y, 110, () => NewWallet());
+        AddButton("Refresh", 128, y, 90, () => { var t = RefreshAll(); });
+        AddButton("Export .ring", 224, y, 100, () => ExportWallet());
+        AddButton("Import .ring", 330, y, 100, () => ImportWallet());
         y += 38;
 
-        AddLabel("Send", LEFT_X, y);
+        AddLabel("Send", 12, y);
         y += 18;
-        txtTo = AddText("", LEFT_X, y, LEFT_W);
-        SetPlaceholder(txtTo, "recipient address (64 hex)");
+        txtTo = AddText("", 12, y, 420); SetPlaceholder(txtTo, "recipient address (64 hex)");
         y += 30;
-        txtAmount = AddText("", LEFT_X, y, 140);
-        SetPlaceholder(txtAmount, "amount");
-        txtData = AddText("", LEFT_X + 148, y, LEFT_W - 148);
-        txtData.MaxLength = 32;
-        SetPlaceholder(txtData, "data (max 32, a-z A-Z 0-9)");
+        txtAmount = AddText("", 12, y, 140); SetPlaceholder(txtAmount, "amount");
+        txtData = AddText("", 160, y, 272); txtData.MaxLength = 32; SetPlaceholder(txtData, "data (max 32)");
         y += 30;
-        btnSend = AddButton("Send", LEFT_X, y, 120);
-        btnSend.Click += delegate { SendAsync(); };
+
+        AddButton("Send", 12, y, 120, async () => await Send());
         y += 34;
 
-        txtStatus = AddText("", LEFT_X, y, LEFT_W, true);
-        txtStatus.Height = 22;
+        txtStatus = AddText("", 12, y, 420, true); txtStatus.Height = 22;
         y += 30;
 
         int ry = 12;
-
-        AddLabel("UTXO", RIGHT_X, ry);
+        AddLabel("UTXO", 448, ry);
         ry += 18;
-        txtUtxo = AddRich("", RIGHT_X, ry, RIGHT_W, 160);
+        txtUtxo = AddRich("", 448, ry, 540, 160);
         ry += 170;
-
-        btnSortAsc = AddButton("Sort ↑ (old→new)", RIGHT_X, ry, 160);
-        btnSortAsc.Click += delegate { sortAsc = true; RenderHistoryAsync(); };
-        btnSortDesc = AddButton("Sort ↓ (new→old)", RIGHT_X + 168, ry, 160);
-        btnSortDesc.Click += delegate { sortAsc = false; RenderHistoryAsync(); };
-        AddLabel("History", RIGHT_X + 340, ry + 4);
+        
+        AddButton("Sort ↑", 448, ry, 80, () => { var t = RenderHistory(true); });
+        AddButton("Sort ↓", 536, ry, 80, () => { var t = RenderHistory(false); });
+        AddLabel("History", 788, ry + 4);
         ry += 32;
-        txtHistory = AddRich("", RIGHT_X, ry, RIGHT_W, 400);
+        txtHistory = AddRich("", 448, ry, 540, 160);
+
+        http.DefaultRequestHeaders.Add("User-Agent", "RingWallet/1.0");
     }
 
-    void AddLabel(string text, int x, int y)
+    void SetStatus(string s, Color? c = null)
     {
-        var l = new Label();
-        l.Text = text; l.Left = x; l.Top = y; l.Width = 200; l.Height = 16;
-        l.ForeColor = Color.FromArgb(154, 154, 162);
-        Controls.Add(l);
+        if (txtStatus.InvokeRequired) { txtStatus.Invoke(new Action(() => SetStatus(s, c))); return; }
+        txtStatus.Text = s;
+        txtStatus.ForeColor = c.HasValue ? c.Value : Color.FromArgb(154, 154, 162);
     }
 
-    TextBox AddText(string text, int x, int y, int w, bool readOnly)
-    {
-        var t = new TextBox();
-        t.Text = text; t.Left = x; t.Top = y; t.Width = w; t.Height = 22;
-        t.BackColor = Color.FromArgb(36, 36, 39);
-        t.ForeColor = Color.FromArgb(230, 230, 234);
-        t.BorderStyle = BorderStyle.FixedSingle;
-        t.ReadOnly = readOnly;
-        Controls.Add(t);
-        return t;
-    }
+    void AddLabel(string text, int x, int y) { Controls.Add(new Label { Text = text, Left = x, Top = y, Width = 200, Height = 16, ForeColor = Color.FromArgb(154, 154, 162) }); }
 
-    TextBox AddText(string text, int x, int y, int w)
+    TextBox AddText(string text, int x, int y, int w, bool readOnly = false)
     {
-        return AddText(text, x, y, w, false);
+        var t = new TextBox { Text = text, Left = x, Top = y, Width = w, Height = 22, BackColor = Color.FromArgb(36, 36, 39), ForeColor = Color.FromArgb(230, 230, 234), BorderStyle = BorderStyle.FixedSingle, ReadOnly = readOnly };
+        Controls.Add(t); return t;
     }
 
     RichTextBox AddRich(string text, int x, int y, int w, int h)
     {
-        var t = new RichTextBox();
-        t.Text = text; t.Left = x; t.Top = y; t.Width = w; t.Height = h;
-        t.BackColor = Color.FromArgb(21, 21, 23);
-        t.ForeColor = Color.FromArgb(184, 184, 190);
-        t.BorderStyle = BorderStyle.FixedSingle;
-        t.ReadOnly = true; t.WordWrap = true;
-        Controls.Add(t);
-        return t;
+        var t = new RichTextBox { Text = text, Left = x, Top = y, Width = w, Height = h, BackColor = Color.FromArgb(21, 21, 23), ForeColor = Color.FromArgb(184, 184, 190), BorderStyle = BorderStyle.FixedSingle, ReadOnly = true, WordWrap = true };
+        Controls.Add(t); return t;
     }
 
-    Button AddButton(string text, int x, int y, int w)
+    void AddButton(string text, int x, int y, int w, Action a)
     {
-        var b = new Button();
-        b.Text = text; b.Left = x; b.Top = y; b.Width = w; b.Height = 26;
-        b.BackColor = Color.FromArgb(46, 46, 52);
-        b.ForeColor = Color.FromArgb(230, 230, 234);
-        b.FlatStyle = FlatStyle.Flat;
+        var b = new Button { Text = text, Left = x, Top = y, Width = w, Height = 26, BackColor = Color.FromArgb(46, 46, 52), ForeColor = Color.FromArgb(230, 230, 234), FlatStyle = FlatStyle.Flat };
         b.FlatAppearance.BorderColor = Color.FromArgb(58, 58, 66);
+        b.Click += (s, e) => a();
         Controls.Add(b);
-        return b;
     }
 
     void SetPlaceholder(TextBox t, string placeholder)
     {
-        t.ForeColor = Color.FromArgb(122, 122, 130);
-        t.Text = placeholder;
-        t.Enter += delegate
-        {
-            if (t.Text == placeholder)
-            {
-                t.Text = "";
-                t.ForeColor = Color.FromArgb(230, 230, 234);
-            }
-        };
-        t.Leave += delegate
-        {
-            if (string.IsNullOrEmpty(t.Text))
-            {
-                t.Text = placeholder;
-                t.ForeColor = Color.FromArgb(122, 122, 130);
-            }
-        };
+        t.ForeColor = Color.FromArgb(122, 122, 130); t.Text = placeholder;
+        t.Enter += delegate { if (t.Text == placeholder) { t.Text = ""; t.ForeColor = Color.FromArgb(230, 230, 234); } };
+        t.Leave += delegate { if (string.IsNullOrEmpty(t.Text)) { t.Text = placeholder; t.ForeColor = Color.FromArgb(122, 122, 130); } };
     }
 
     static string Sha256Hex(string s)
@@ -173,20 +119,7 @@ public class RingWallet : Form
         using (var sha = SHA256.Create())
         {
             var bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(s));
-            var sb = new StringBuilder();
-            foreach (var b in bytes) sb.Append(b.ToString("x2"));
-            return sb.ToString();
-        }
-    }
-
-    static string Sha256Hex(byte[] data)
-    {
-        using (var sha = SHA256.Create())
-        {
-            var bytes = sha.ComputeHash(data);
-            var sb = new StringBuilder();
-            foreach (var b in bytes) sb.Append(b.ToString("x2"));
-            return sb.ToString();
+            return string.Concat(bytes.Select(b => b.ToString("x2")));
         }
     }
 
@@ -194,29 +127,12 @@ public class RingWallet : Form
     {
         var buf = new byte[32];
         using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(buf);
-        var sb = new StringBuilder();
-        foreach (var b in buf) sb.Append(b.ToString("x2"));
-        return sb.ToString();
-    }
-
-    void SetStatus(string s, Color? c)
-    {
-        txtStatus.Text = s;
-        txtStatus.ForeColor = c.HasValue ? c.Value : Color.FromArgb(154, 154, 162);
-    }
-
-    void SetStatus(string s)
-    {
-        SetStatus(s, null);
+        return string.Concat(buf.Select(b => b.ToString("x2")));
     }
 
     async Task<Dictionary<string, object>> GetJson(string path)
     {
-        try
-        {
-            var s = await http.GetStringAsync(node + path);
-            return json.Deserialize<Dictionary<string, object>>(s);
-        }
+        try { return json.Deserialize<Dictionary<string, object>>(await http.GetStringAsync(node + path)); }
         catch { return null; }
     }
 
@@ -224,8 +140,7 @@ public class RingWallet : Form
     {
         try
         {
-            var jsonStr = json.Serialize(body);
-            var content = new StringContent(jsonStr, Encoding.UTF8, "application/json");
+            var content = new StringContent(json.Serialize(body), Encoding.UTF8, "application/json");
             var resp = await http.PostAsync(node + path, content);
             var s = await resp.Content.ReadAsStringAsync();
             return json.Deserialize<Dictionary<string, object>>(s);
@@ -235,50 +150,33 @@ public class RingWallet : Form
 
     void NewWallet()
     {
-        phrase = RandomPhrase();
-        address = Sha256Hex(phrase);
+        phrase = RandomPhrase(); address = Sha256Hex(phrase);
         txtAddress.Text = address;
-        MessageBox.Show("SECRET PHRASE (save it):\n\n" + phrase + "\n\nAddress:\n" + address, "New wallet");
         SetStatus("New wallet created", Color.FromArgb(107, 196, 138));
-        RefreshAllAsync();
-    }
-
-    async void RefreshAllAsync()
-    {
-        try { await RefreshAll(); } catch { }
+        MessageBox.Show("SECRET PHRASE:\n\n" + phrase + "\n\nAddress:\n" + address, "New wallet");
+        var t = RefreshAll();
     }
 
     void ExportWallet()
     {
-        if (phrase == null || address == null) { SetStatus("No wallet", Color.FromArgb(224, 107, 107)); return; }
-        var obj = new Dictionary<string, object>();
-        obj["type"] = "ring-wallet";
-        obj["version"] = 1;
-        obj["address"] = address;
-        obj["phrase"] = phrase;
-        var s = json.Serialize(obj);
-        var dlg = new SaveFileDialog();
-        dlg.FileName = address.Substring(0, 12) + ".ring";
-        dlg.Filter = "RING wallet|*.ring|All|*.*";
-        if (dlg.ShowDialog() == DialogResult.OK) File.WriteAllText(dlg.FileName, s);
+        if (phrase == null) { SetStatus("No wallet", Color.FromArgb(224, 107, 107)); return; }
+        var obj = new Dictionary<string, object> { { "type", "ring-wallet" }, { "version", 1 }, { "address", address }, { "phrase", phrase } };
+        var dlg = new SaveFileDialog { FileName = address.Substring(0, 12) + ".ring", Filter = "RING wallet|*.ring" };
+        if (dlg.ShowDialog() == DialogResult.OK) { File.WriteAllText(dlg.FileName, json.Serialize(obj)); }
     }
 
     void ImportWallet()
     {
-        var dlg = new OpenFileDialog();
-        dlg.Filter = "RING wallet|*.ring|All|*.*";
+        var dlg = new OpenFileDialog { Filter = "RING wallet|*.ring" };
         if (dlg.ShowDialog() != DialogResult.OK) return;
         try
         {
-            var s = File.ReadAllText(dlg.FileName);
-            var d = json.Deserialize<Dictionary<string, object>>(s);
-            var ph = d["phrase"].ToString();
-            var ad = d["address"].ToString();
+            var d = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(dlg.FileName));
+            var ph = d["phrase"].ToString(); var ad = d["address"].ToString();
             if (Sha256Hex(ph) != ad) { SetStatus("Address mismatch", Color.FromArgb(224, 107, 107)); return; }
-            phrase = ph; address = ad;
-            txtAddress.Text = address;
+            phrase = ph; address = ad; txtAddress.Text = address;
             SetStatus("Imported", Color.FromArgb(107, 196, 138));
-            RefreshAllAsync();
+            var t = RefreshAll();
         }
         catch (Exception ex) { SetStatus("Error: " + ex.Message, Color.FromArgb(224, 107, 107)); }
     }
@@ -286,212 +184,209 @@ public class RingWallet : Form
     async Task RefreshAll()
     {
         if (!string.IsNullOrEmpty(txtNode.Text)) node = txtNode.Text.TrimEnd('/');
-        if (address == null) { SetStatus("No wallet"); return; }
+        if (address == null) return;
+        
         var b = await GetJson("/balance?address=" + Uri.EscapeDataString(address));
-        if (b != null && b.ContainsKey("balance")) txtBalance.Text = b["balance"].ToString();
+        if (b != null && b.ContainsKey("balance")) { txtBalance.Text = b["balance"].ToString(); }
+        
         var u = await GetJson("/utxo?address=" + Uri.EscapeDataString(address));
-        RenderUtxo(u);
-        await RenderHistory();
-    }
-
-    void RenderUtxo(Dictionary<string, object> u)
-    {
         txtUtxo.Clear();
-        if (u == null || !u.ContainsKey("utxo")) return;
-        var list = (object[])u["utxo"];
-        if (list.Length == 0) { txtUtxo.Text = "no utxo"; return; }
-        var rows = new List<string>();
-        foreach (Dictionary<string, object> x in list)
-            rows.Add(x["key"] + " -> " + x["amount"]);
-        txtUtxo.Text = string.Join("\n", rows.ToArray());
+        if (u != null && u.ContainsKey("utxo"))
+        {
+            var list = (ArrayList)u["utxo"];
+            if (list.Count == 0) txtUtxo.Text = "no utxo";
+            else
+            {
+                var rows = new List<string>();
+                foreach (Dictionary<string, object> x in list) rows.Add(x["key"] + " -> " + x["amount"]);
+                txtUtxo.Text = string.Join("\n", rows.ToArray());
+            }
+        }
+        await RenderHistory(false);
     }
 
-    async Task RenderHistory()
+    async Task RenderHistory(bool asc)
     {
         txtHistory.Clear();
         if (address == null) return;
         var c = await GetJson("/chain");
         if (c == null || !c.ContainsKey("chain")) return;
-        var chain = (object[])c["chain"];
-        var rows = new List<HistRow>();
-        foreach (Dictionary<string, object> b in chain)
+        
+        var rows = new List<Tuple<int, string, string, string>>();
+        foreach (Dictionary<string, object> b in (ArrayList)c["chain"])
         {
             var blockIdx = Convert.ToInt32(b["index"]);
-            var txs = (object[])b["txs"];
-            foreach (Dictionary<string, object> tx in txs)
+            foreach (Dictionary<string, object> tx in (ArrayList)b["txs"])
             {
                 if (tx["type"].ToString() != "transfer") continue;
                 var to = tx["to"] == null ? null : tx["to"].ToString();
-                var outputs = (object[])tx["outputs"];
+                var outputs = (ArrayList)tx["outputs"];
                 bool involves = to == address;
-                if (!involves)
-                {
-                    foreach (Dictionary<string, object> o in outputs)
-                    {
-                        if (o["address"].ToString() == address) { involves = true; break; }
-                    }
-                }
+                if (!involves) foreach (Dictionary<string, object> o in outputs) if (o["address"].ToString() == address) { involves = true; break; }
                 if (!involves) continue;
+                
                 string line;
                 if (to == address)
                 {
                     decimal amt = 0;
-                    foreach (Dictionary<string, object> o in outputs)
-                    {
-                        if (o["address"].ToString() == address) amt = Convert.ToDecimal(o["amount"]);
-                    }
+                    foreach (Dictionary<string, object> o in outputs) if (o["address"].ToString() == address) amt = Convert.ToDecimal(o["amount"]);
                     line = "block " + blockIdx + " | in: +" + amt;
                 }
                 else
                 {
                     decimal amt = 0;
-                    foreach (Dictionary<string, object> o in outputs)
-                    {
-                        if (o["address"].ToString() != address) { amt = Convert.ToDecimal(o["amount"]); break; }
-                    }
+                    foreach (Dictionary<string, object> o in outputs) if (o["address"].ToString() != address) { amt = Convert.ToDecimal(o["amount"]); break; }
                     line = "block " + blockIdx + " | out: -" + amt;
                 }
-                var hr = new HistRow();
-                hr.Block = blockIdx;
-                hr.Line = line;
-                hr.TxId = tx["id"].ToString();
-                hr.Data = tx.ContainsKey("data") && tx["data"] != null ? tx["data"].ToString() : null;
-                rows.Add(hr);
+                var data = tx.ContainsKey("data") && tx["data"] != null ? tx["data"].ToString() : null;
+                rows.Add(new Tuple<int, string, string, string>(blockIdx, line, tx["id"].ToString(), data));
             }
         }
-        rows.Sort(delegate (HistRow a, HistRow b) { return sortAsc ? a.Block.CompareTo(b.Block) : b.Block.CompareTo(a.Block); });
+
+        rows.Sort((a, b) => asc ? a.Item1.CompareTo(b.Item1) : b.Item1.CompareTo(a.Item1));
         var lines = new List<string>();
         var seen = new HashSet<string>();
         foreach (var r in rows)
         {
-            if (seen.Contains(r.TxId)) continue;
-            seen.Add(r.TxId);
-            lines.Add(r.Line);
-            if (r.Data != null)
+            if (seen.Contains(r.Item3)) continue;
+            seen.Add(r.Item3);
+            lines.Add(r.Item2);
+            if (r.Item4 != null)
             {
-                var rr = await PostJson("/data", new Dictionary<string, object> { { "txId", r.TxId }, { "address", address } });
-                if (rr != null && rr.ContainsKey("ok") && (bool)rr["ok"] && rr.ContainsKey("data"))
-                    lines.Add("    data: " + rr["data"]);
+                var rr = await PostJson("/data", new Dictionary<string, object> { { "txId", r.Item3 }, { "address", address } });
+                if (rr != null && rr.ContainsKey("ok") && (bool)rr["ok"]) lines.Add("    data: " + rr["data"]);
             }
         }
         txtHistory.Text = lines.Count == 0 ? "no transfers" : string.Join("\n", lines.ToArray());
     }
 
-    void RenderHistoryAsync()
+    string ToJsonArray(List<Dictionary<string, object>> list)
     {
-        RenderHistoryAsyncImpl();
-    }
-
-    async void RenderHistoryAsyncImpl()
-    {
-        try { await RenderHistory(); } catch { }
-    }
-
-    async void SendAsync()
-    {
-        try { await Send(); } catch { }
-    }
-
-    string ReadField(TextBox t, string placeholder)
-    {
-        var v = t.Text.Trim();
-        if (v == placeholder) return "";
-        return v;
+        var sb = new StringBuilder("[");
+        for (int i = 0; i < list.Count; i++)
+        {
+            var d = list[i];
+            sb.Append("{");
+            int j = 0;
+            foreach (var kv in d)
+            {
+                sb.Append("\"").Append(kv.Key).Append("\":");
+                if (kv.Value is decimal)
+                    sb.Append(Convert.ToDecimal(kv.Value).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                else if (kv.Value is int || kv.Value is long || kv.Value is double)
+                    sb.Append(kv.Value.ToString());
+                else
+                    sb.Append("\"").Append(kv.Value).Append("\"");
+                
+                if (++j < d.Count) sb.Append(",");
+            }
+            sb.Append("}");
+            if (i < list.Count - 1) sb.Append(",");
+        }
+        sb.Append("]");
+        return sb.ToString();
     }
 
     async Task Send()
     {
-        if (phrase == null || address == null) { SetStatus("No wallet", Color.FromArgb(224, 107, 107)); return; }
-        var to = ReadField(txtTo, "recipient address (64 hex)");
+        if (busy) return;
+        if (phrase == null) { SetStatus("No wallet", Color.FromArgb(224, 107, 107)); return; }
+        
+        var to = txtTo.Text.Trim();
+        if (to == "recipient address (64 hex)") to = "";
         if (to.Length != 64) { SetStatus("Bad recipient", Color.FromArgb(224, 107, 107)); return; }
+        
         decimal amount;
-        var amountStr = ReadField(txtAmount, "amount");
-        if (!decimal.TryParse(amountStr, out amount) || amount <= 0) { SetStatus("Bad amount", Color.FromArgb(224, 107, 107)); return; }
-        var data = ReadField(txtData, "data (max 32, a-z A-Z 0-9)");
-        if (!string.IsNullOrEmpty(data) && (data.Length > 32 || !System.Text.RegularExpressions.Regex.IsMatch(data, "^[a-zA-Z0-9]+$")))
+        var amountStr = txtAmount.Text.Trim();
+        if (amountStr == "amount") amountStr = "";
+        if (!decimal.TryParse(amountStr, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out amount) || amount <= 0) { SetStatus("Bad amount", Color.FromArgb(224, 107, 107)); return; }
+        
+        var data = txtData.Text.Trim();
+        if (data == "data (max 32)") data = "";
+        if (!string.IsNullOrEmpty(data) && (data.Length > 32 || !Regex.IsMatch(data, "^[a-zA-Z0-9]+$")))
         { SetStatus("Bad data", Color.FromArgb(224, 107, 107)); return; }
 
-        var u = await GetJson("/utxo?address=" + Uri.EscapeDataString(address));
-        if (u == null || !u.ContainsKey("utxo")) { SetStatus("No UTXO", Color.FromArgb(224, 107, 107)); return; }
-        var list = (object[])u["utxo"];
-        if (list.Length == 0) { SetStatus("No UTXO", Color.FromArgb(224, 107, 107)); return; }
+        busy = true;
+        SetStatus("Sending...");
 
-        var draft = new Dictionary<string, object>();
-        draft["type"] = "transfer";
-        draft["inputs"] = new List<object>();
-        var outList = new List<object>();
-        var out0 = new Dictionary<string, object>();
-        out0["address"] = to; out0["amount"] = amount;
-        outList.Add(out0);
-        draft["outputs"] = outList;
-        if (!string.IsNullOrEmpty(data)) draft["data"] = data;
-        var draftSize = json.Serialize(draft).Length;
-        var fee = Math.Max(0.0001m, Math.Round(0.0001m * draftSize, 8));
-        var total = amount + fee;
-
-        var inputs = new List<object>();
-        var outputs = new List<object>();
-        var o0 = new Dictionary<string, object>();
-        o0["address"] = to; o0["amount"] = amount;
-        outputs.Add(o0);
-        decimal sum = 0;
-        foreach (Dictionary<string, object> x in list)
+        try
         {
-            var key = x["key"].ToString();
-            var parts = key.Split(':');
-            var inp = new Dictionary<string, object>();
-            inp["tx"] = parts[0];
-            inp["index"] = int.Parse(parts[1]);
-            inp["phrase"] = phrase;
-            inputs.Add(inp);
-            sum += Convert.ToDecimal(x["amount"]);
-            if (sum >= total) break;
-        }
-        if (sum < total) { SetStatus("Insufficient funds, need " + total, Color.FromArgb(224, 107, 107)); return; }
+            var u = await GetJson("/utxo?address=" + Uri.EscapeDataString(address));
+            if (u == null || !u.ContainsKey("utxo")) { SetStatus("No UTXO", Color.FromArgb(224, 107, 107)); return; }
+            var list = (ArrayList)u["utxo"];
+            if (list.Count == 0) { SetStatus("No UTXO", Color.FromArgb(224, 107, 107)); return; }
 
-        var change = Math.Round(sum - amount - fee, 8);
-        string changePhrase = null, changeAddress = null;
-        if (change > 0)
-        {
-            changePhrase = RandomPhrase();
-            changeAddress = Sha256Hex(changePhrase);
-            var oc = new Dictionary<string, object>();
-            oc["address"] = changeAddress; oc["amount"] = change;
-            outputs.Add(oc);
-        }
+            var changePhrase = RandomPhrase();
+            var changeAddress = Sha256Hex(changePhrase);
 
-        var inputsJson = json.Serialize(inputs);
-        var outputsJson = json.Serialize(outputs);
-        var idStr = "transfer" + "|" + "" + "|" + "" + "|" + "0" + "|" + "" + "|" + inputsJson + "|" + outputsJson + "|" + (data == null ? "" : data);
-        var tx = new Dictionary<string, object>();
-        tx["type"] = "transfer";
-        tx["inputs"] = inputs;
-        tx["outputs"] = outputs;
-        tx["id"] = Sha256Hex(idStr);
-        if (!string.IsNullOrEmpty(data)) tx["data"] = data;
+            var inputs = new List<Dictionary<string, object>>();
+            decimal sum = 0;
+            Dictionary<string, object> tx = null;
+            decimal fee = 0;
+            decimal change = 0;
 
-        var wrap = new Dictionary<string, object> { { "tx", tx } };
-        var r = await PostJson("/tx", wrap);
-        if (r == null) { SetStatus("Node unreachable", Color.FromArgb(224, 107, 107)); return; }
-        if (!r.ContainsKey("ok") || !(bool)r["ok"])
-        {
-            var err = r.ContainsKey("error") ? r["error"].ToString() : "rejected";
-            SetStatus("Rejected: " + err, Color.FromArgb(224, 107, 107));
-            return;
+            foreach (Dictionary<string, object> x in list)
+            {
+                var key = x["key"].ToString();
+                var parts = key.Split(':');
+                inputs.Add(new Dictionary<string, object> { { "tx", parts[0] }, { "index", int.Parse(parts[1]) }, { "phrase", phrase } });
+                sum += Convert.ToDecimal(x["amount"]);
+
+                int currentSize = 0;
+                int iterations = 0;
+                
+                while (iterations < 5)
+                {
+                    iterations++;
+                    var outputs = new List<Dictionary<string, object>> { new Dictionary<string, object> { { "address", to }, { "amount", amount } } };
+                    if (change > 0) outputs.Add(new Dictionary<string, object> { { "address", changeAddress }, { "amount", change } });
+                    
+                    tx = new Dictionary<string, object> { { "type", "transfer" }, { "inputs", inputs }, { "outputs", outputs } };
+                    if (!string.IsNullOrEmpty(data)) tx["data"] = data;
+                    else tx.Remove("data");
+                    
+                    var inputsStr = ToJsonArray(inputs);
+                    var outputsStr = ToJsonArray(outputs);
+                    var idStr = "transfer" + "|" + "" + "|" + to + "|" + amount.ToString(System.Globalization.CultureInfo.InvariantCulture) + "|" + "" + "|" + inputsStr + "|" + outputsStr + "|" + data;
+                    tx["id"] = Sha256Hex(idStr);
+                    
+                    var size = json.Serialize(tx).Length;
+                    var targetFee = Math.Max(0.0001m, Math.Round(0.0001m * size, 8));
+                    
+                    if (targetFee == fee && change >= 0 && currentSize == size) break;
+                    
+                    fee = targetFee;
+                    currentSize = size;
+                    change = Math.Round(sum - amount - fee, 8);
+                }
+
+                if (sum >= amount + fee) break;
+            }
+
+            if (tx == null || change < 0 || sum < amount + fee) { SetStatus("Insufficient funds", Color.FromArgb(224, 107, 107)); return; }
+
+            var r = await PostJson("/tx", new Dictionary<string, object> { { "tx", tx } });
+            
+            if (r == null) { SetStatus("Node unreachable", Color.FromArgb(224, 107, 107)); return; }
+            if (!r.ContainsKey("ok") || !(bool)r["ok"])
+            {
+                var err = r.ContainsKey("error") ? r["error"].ToString() : "rejected";
+                SetStatus("Rejected: " + err, Color.FromArgb(224, 107, 107));
+                return;
+            }
+
+            SetStatus("Sent, fee " + r["fee"] + ", size " + r["size"], Color.FromArgb(107, 196, 138));
+            
+            if (change > 0)
+            {
+                MessageBox.Show("CHANGE PHRASE:\n\n" + changePhrase + "\n\nAddress:\n" + changeAddress + "\n\nAmount: " + change, "Change Address");
+                phrase = changePhrase; address = changeAddress; txtAddress.Text = address;
+            }
+            txtAmount.Text = "amount"; txtAmount.ForeColor = Color.FromArgb(122, 122, 130);
+            txtData.Text = "data (max 32)"; txtData.ForeColor = Color.FromArgb(122, 122, 130);
+            await RefreshAll();
         }
-        SetStatus("Sent, fee " + r["fee"] + ", size " + r["size"], Color.FromArgb(107, 196, 138));
-        if (changePhrase != null)
-        {
-            MessageBox.Show("CHANGE PHRASE (save it):\n\n" + changePhrase + "\n\nAddress:\n" + changeAddress, "Change");
-            phrase = changePhrase;
-            address = changeAddress;
-            txtAddress.Text = address;
-        }
-        txtAmount.Text = "amount";
-        txtAmount.ForeColor = Color.FromArgb(122, 122, 130);
-        txtData.Text = "data (max 32, a-z A-Z 0-9)";
-        txtData.ForeColor = Color.FromArgb(122, 122, 130);
-        await RefreshAll();
+        finally { busy = false; }
     }
 
     [STAThread]
@@ -500,13 +395,5 @@ public class RingWallet : Form
         if (args.Length > 0) node = args[0].TrimEnd('/');
         Application.EnableVisualStyles();
         Application.Run(new RingWallet());
-    }
-
-    class HistRow
-    {
-        public int Block;
-        public string Line;
-        public string TxId;
-        public string Data;
     }
 }
