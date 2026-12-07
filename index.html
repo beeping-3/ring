@@ -18,6 +18,9 @@ body {
 h1 { font-size: 42px; color: #f0f0f2; margin: 0 0 10px; letter-spacing: 2px; }
 h1 span { color: #7a7a82; }
 p { font-size: 18px; color: #b8b8be; margin-bottom: 40px; line-height: 1.6; }
+.note { font-size: 15px; color: #9a9aa2; margin-top: -20px; }
+.note a { color: #f0f0f2; text-decoration: none; }
+.note a:hover { text-decoration: underline; }
 .section-title {
     font-size: 13px; color: #7a7a82; text-transform: uppercase;
     letter-spacing: 0.1em; margin: 40px 0 20px; font-weight: 700;
@@ -45,7 +48,13 @@ a.btn:active { transform: translateY(0); }
 <div class="container">
     <h1>RING <span>Network</span></h1>
     <p>
-        RING is a simple decentralized cryptocurrency with its own P2P network, written from scratch in Node.js. It uses UTXO, a memory-based mining algorithm, and pays miners with block rewards and fees. No presale, no ICO, no central server.
+        RING is a Layer 1 cryptocurrency built from scratch in Node.js.
+        It has its own P2P network, UTXO model, memory-hard PoW and CPU mining.
+        No presale, no ICO, no premine — all coins come from mining.
+    </p>
+    <p class="note">
+        Found a bug or error? Report it on Telegram:
+        <a href="https://t.me/Rinngc" target="_blank">t.me/Rinngc</a>
     </p>
 
     <div class="section-title">Network</div>
@@ -67,6 +76,8 @@ a.btn:active { transform: translateY(0); }
 
     <div class="source-link">
         <a href="https://github.com/beeping-3/ring" target="_blank">Source Code on GitHub</a>
+        &nbsp;·&nbsp;
+        <a href="https://t.me/Rinngc" target="_blank">Telegram: t.me/Rinngc</a>
     </div>
 </div>
 </body>
