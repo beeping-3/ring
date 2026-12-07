@@ -223,6 +223,9 @@ function verifyTxAgainst(utxo, tx, seen) {
             ok = true;
         } else if (sha256hex(Buffer.from(proof)) === u.address) {
             ok = true;
+        } else {
+            const expected = sha256hex(Buffer.from(proof + '|' + key));
+            if (expected === u.address) ok = true;
         }
         
         if (!ok) return 'proof mismatch ' + key;
@@ -489,7 +492,8 @@ const server = http.createServer(async (req, res) => {
             const storedTx = JSON.parse(JSON.stringify(tx));
             for (const inp of storedTx.inputs) {
                 if (inp.proof && inp.proof.length !== 64) {
-                    inp.proof = sha256hex(Buffer.from(inp.proof));
+                    const key = inp.tx + ':' + inp.index;
+                    inp.proof = sha256hex(Buffer.from(inp.proof + '|' + key));
                 }
             }
             storedTx.id = txId(storedTx);
