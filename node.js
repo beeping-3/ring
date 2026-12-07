@@ -7,7 +7,7 @@ const PORT = parseInt(process.argv[2], 10);
 if (!PORT) { console.log('Usage: node node.js <port> [peer-url]'); process.exit(1); }
 
 const PEERS_FILE = path.join(__dirname, 'peers.json');
-const CHAIN_FILE = path.join(__dirname, 'chain.jsonl'); // Теперь .jsonl
+const CHAIN_FILE = path.join(__dirname, 'chain.jsonl');
 const MEMPOOL_FILE = path.join(__dirname, 'mempool.json');
 const DATA_FILE = path.join(__dirname, 'data.json');
 
@@ -47,22 +47,21 @@ function savePeers() { saveJSON(PEERS_FILE, peers); }
 function loadChain() {
     chain = [];
     if (fs.existsSync(CHAIN_FILE)) {
-        const lines = fs.readFileSync(CHAIN_FILE, 'utf8').split('\n');
-        for (const line of lines) {
-            if (line.trim()) {
-                try { chain.push(JSON.parse(line)); } catch (e) {}
+        try {
+            const lines = fs.readFileSync(CHAIN_FILE, 'utf8').split('\n');
+            for (const line of lines) {
+                if (line.trim()) chain.push(JSON.parse(line));
             }
+        } catch (e) {
+            console.error('Chain file corrupted, starting fresh');
         }
     }
-    if (!chain.length) {
-        chain = [genesisBlock()];
-        fs.writeFileSync(CHAIN_FILE, JSON.stringify(chain[0]) + '\n');
-    }
+    if (!chain.length) { chain = [genesisBlock()]; saveChain(); }
 }
-
-function saveBlock(block) {
-    // Дописываем в конец файла, не перезаписывая весь блокчейн
-    fs.appendFileSync(CHAIN_FILE, JSON.stringify(stripBlockData(block)) + '\n');
+function saveChain() {
+    const lines = chain.map(b => JSON.stringify(b)).join('\n');
+    fs.writeFileSync(CHAIN_FILE + '.tmp', lines + '\n');
+    fs.renameSync(CHAIN_FILE + '.tmp', CHAIN_FILE);
 }
 
 function loadMempool() { mempool = loadJSON(MEMPOOL_FILE, []); if (!Array.isArray(mempool)) mempool = []; }
@@ -76,8 +75,8 @@ function stripTxData(tx) {
     if (copy.data) { dataStore[copy.id] = copy.data; delete copy.data; }
     return copy;
 }
-function stripBlockData(b) {
-    return Object.assign({}, b, { txs: b.txs.map(stripTxData) });
+function stripChainData(c) {
+    return c.map(b => Object.assign({}, b, { txs: b.txs.map(stripTxData) }));
 }
 
 function blockHash(b) {
@@ -158,8 +157,13 @@ function balanceOf(address) {
     return Math.round(s * 1e8) / 1e8;
 }
 
-function txSize(tx) { return JSON.stringify(tx).length; }
-function minFeeFor(tx) { return Math.max(MIN_FEE, Math.round(FEE_PER_BYTE * txSize(tx) * 1e8) / 1e8); }
+function txSize(tx) {
+    return JSON.stringify(tx).length;
+}
+
+function minFeeFor(tx) {
+    return Math.max(MIN_FEE, Math.round(FEE_PER_BYTE * txSize(tx) * 1e8) / 1e8);
+}
 
 function verifyTxAgainst(utxo, tx, seen) {
     if (!tx || tx.type !== 'transfer') return 'bad tx type';
@@ -192,7 +196,8 @@ function verifyTxAgainst(utxo, tx, seen) {
     if (outSum > inSum) return 'outputs exceed inputs';
     if (txId(tx) !== tx.id) return 'bad tx id';
     const fee = Math.round((inSum - outSum) * 1e8) / 1e8;
-    if (fee < minFeeFor(tx)) return 'fee too low';
+    const need = minFeeFor(tx);
+    if (fee < need) return 'fee too low, need ' + need + ' for ' + txSize(tx) + ' bytes';
     return null;
 }
 
@@ -247,9 +252,7 @@ function replaceChain(newChain) {
     const err = validateChain(newChain);
     if (err) return { ok: false, error: err };
     chain = newChain;
-    // Перезаписываем файл только при замене цепи (синхронизации)
-    const content = chain.map(b => JSON.stringify(stripBlockData(b))).join('\n') + '\n';
-    fs.writeFileSync(CHAIN_FILE, content);
+    saveChain();
     mempool = [];
     saveMempool();
     return { ok: true };
@@ -357,7 +360,7 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'GET' && p === '/') {
             return send(res, { ok: true, port: PORT, height: chain.length - 1, peers: peers.length, mempool: mempool.length });
         }
-        if (req.method === 'GET' && p === '/chain') return send(res, { chain: chain.map(stripBlockData) });
+        if (req.method === 'GET' && p === '/chain') return send(res, { chain: stripChainData(chain) });
         if (req.method === 'GET' && p === '/peers') return send(res, { peers });
         if (req.method === 'POST' && p === '/peers') {
             const { peer } = await body(req);
@@ -388,7 +391,8 @@ const server = http.createServer(async (req, res) => {
                     nextTarget: hexFromTarget(nt), reward: rewardAt(tip.index + 1), height: chain.length - 1
                 });
             } catch (e) {
-                return send(res, { ok: false, error: String(e.message) }, 500);
+                console.error('[tip]', e && e.stack ? e.stack : e);
+                return send(res, { ok: false, error: String(e && e.message ? e.message : e) }, 500);
             }
         }
         if (req.method === 'GET' && p === '/stats') {
@@ -405,7 +409,8 @@ const server = http.createServer(async (req, res) => {
                     feePerByte: FEE_PER_BYTE, minFee: MIN_FEE, dataMax: DATA_MAX
                 });
             } catch (e) {
-                return send(res, { ok: false, error: String(e.message) }, 500);
+                console.error('[stats]', e && e.stack ? e.stack : e);
+                return send(res, { ok: false, error: String(e && e.message ? e.message : e) }, 500);
             }
         }
         if (req.method === 'POST' && p === '/tx') {
@@ -446,15 +451,20 @@ const server = http.createServer(async (req, res) => {
             const { block } = await body(req);
             if (!block) return send(res, { ok: false, error: 'no block' }, 400);
             const tip = chain[chain.length - 1];
-            const incoming = stripBlockData(block);
+            const incoming = Object.assign({}, block, { txs: block.txs.map(t => {
+                const copy = Object.assign({}, t);
+                if (copy.data) { dataStore[copy.id] = copy.data; delete copy.data; }
+                return copy;
+            }) });
             if (incoming.index === tip.index + 1) {
                 const err = verifyBlock(incoming, tip);
                 if (err) return send(res, { ok: false, error: err }, 400);
                 chain.push(incoming);
-                saveBlock(incoming);
                 saveData();
+                saveChain();
                 mempool = mempool.filter(t => !incoming.txs.some(bt => bt.id === t.id));
                 saveMempool();
+                console.log(`[block] ${incoming.index} ${incoming.hash.slice(0, 12)} txs=${incoming.txs.length} fees=${incoming.fees}`);
                 broadcastBlock(incoming);
                 return send(res, { ok: true, accepted: true });
             }
@@ -465,8 +475,8 @@ const server = http.createServer(async (req, res) => {
                     const err = verifyBlock(incoming, tip2);
                     if (err) return send(res, { ok: false, error: err }, 400);
                     chain.push(incoming);
-                    saveBlock(incoming);
                     saveData();
+                    saveChain();
                     mempool = mempool.filter(t => !incoming.txs.some(bt => bt.id === t.id));
                     saveMempool();
                     broadcastBlock(incoming);
@@ -479,11 +489,14 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(404);
         res.end('Not found');
     } catch (e) {
+        console.error('[error]', req.method, req.url, e && e.stack ? e.stack : e);
         res.writeHead(500, {
             'Content-Type': 'application/json',
-            'Access-Control-Allow-Origin': '*'
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type'
         });
-        res.end(JSON.stringify({ ok: false, error: String(e.message) }));
+        res.end(JSON.stringify({ ok: false, error: String(e && e.message ? e.message : e) }));
     }
 });
 
