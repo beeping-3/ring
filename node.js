@@ -77,17 +77,9 @@ function saveChain() {
 }
 
 function loadMempool() { mempool = loadJSON(MEMPOOL_FILE, []); if (!Array.isArray(mempool)) mempool = []; }
-function saveMempool() { saveJSON(MEMPOOL_FILE, mempool.map(stripTxData)); }
+function saveMempool() { saveJSON(MEMPOOL_FILE, mempool); }
 function loadData() { dataStore = loadJSON(DATA_FILE, {}); if (typeof dataStore !== 'object' || !dataStore) dataStore = {}; }
 function saveData() { saveJSON(DATA_FILE, dataStore); }
-
-function stripTxData(tx) {
-    if (!tx || typeof tx !== 'object') return tx;
-    const copy = Object.assign({}, tx);
-    if (copy.data) { dataStore[copy.id] = copy.data; delete copy.data; }
-    return copy;
-}
-function stripChainData(c) { return c.map(b => Object.assign({}, b, { txs: b.txs.map(stripTxData) })); }
 
 function blockHash(b) {
     return sha256hex(Buffer.from(
@@ -160,8 +152,23 @@ function utxoFromChain(upToIndex) {
     return utxo;
 }
 
-function balanceOf(address) {
+function utxoWithMempool() {
     const utxo = utxoFromChain();
+    for (const tx of mempool) {
+        if (!tx || tx.type !== 'transfer') continue;
+        for (const inp of tx.inputs || []) {
+            const key = inp.tx + ':' + inp.index;
+            if (utxo.has(key)) utxo.get(key).spent = true;
+        }
+        for (let i = 0; i < (tx.outputs || []).length; i++) {
+            utxo.set(tx.id + ':' + i, { address: tx.outputs[i].address, amount: tx.outputs[i].amount, spent: false });
+        }
+    }
+    return utxo;
+}
+
+function balanceOf(address) {
+    const utxo = utxoWithMempool();
     let s = 0;
     for (const [, v] of utxo) if (!v.spent && v.address === address) s += v.amount;
     return Math.round(s * 1e8) / 1e8;
@@ -214,6 +221,7 @@ function verifyBlock(block, prev, utxo) {
     if (block.txs[0].type !== 'coinbase') return 'first not coinbase';
     if (block.txs[0].amount !== Math.round((rewardAt(block.index) + block.fees) * 1e8) / 1e8) return 'bad coinbase amount';
     if (block.txs[0].to.length !== 64) return 'bad coinbase address';
+    if (txId(block.txs[0]) !== block.txs[0].id) return 'bad coinbase id';
     const expectedMemory = memoryHashFor(block.index, block.prev, block.ts, block.target, block.nonce);
     if (expectedMemory !== block.memoryHash) return 'bad memoryHash';
     if (blockHash(block) !== block.hash) return 'bad hash';
@@ -375,7 +383,7 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'GET' && p === '/') {
             return send(res, { ok: true, port: PORT, height: chain.length - 1, peers: peers.length, mempool: mempool.length });
         }
-        if (req.method === 'GET' && p === '/chain') return send(res, { chain: stripChainData(chain) });
+        if (req.method === 'GET' && p === '/chain') return send(res, { chain });
         if (req.method === 'GET' && p === '/peers') return send(res, { peers });
         if (req.method === 'POST' && p === '/peers') {
             const { peer } = await body(req);
@@ -394,7 +402,7 @@ const server = http.createServer(async (req, res) => {
         if (req.method === 'GET' && p === '/utxo') {
             const address = u.searchParams.get('address');
             const all = [];
-            const utxo = utxoFromChain();
+            const utxo = utxoWithMempool();
             for (const [key, v] of utxo) if (!v.spent) all.push({ key, address: v.address, amount: v.amount });
             return send(res, { utxo: address ? all.filter(x => x.address === address) : all });
         }
@@ -434,7 +442,7 @@ const server = http.createServer(async (req, res) => {
             const { tx } = await body(req);
             if (!tx) return send(res, { ok: false, error: 'no tx' }, 400);
             if (mempool.find(t => t.id === tx.id)) return send(res, { ok: true, duplicate: true });
-            const utxo = utxoFromChain();
+            const utxo = utxoWithMempool();
             const seen = new Set();
             const e = verifyTxAgainst(utxo, tx, seen);
             if (e) { log('tx rejected', tx.id ? tx.id.slice(0, 12) : '?', e); return send(res, { ok: false, error: e }, 400); }
@@ -445,9 +453,8 @@ const server = http.createServer(async (req, res) => {
             }
             for (const out of tx.outputs) outSum += out.amount;
             const fee = Math.round((inSum - outSum) * 1e8) / 1e8;
-            const stored = stripTxData(tx);
-            if (tx.data) saveData();
-            mempool.push(stored);
+            if (tx.data) { dataStore[tx.id] = tx.data; saveData(); }
+            mempool.push(tx);
             saveMempool();
             log('tx accepted', tx.id.slice(0, 12), 'fee', fee, 'size', txSize(tx));
             broadcastTx(tx);
@@ -469,11 +476,12 @@ const server = http.createServer(async (req, res) => {
             const { block } = await body(req);
             if (!block) return send(res, { ok: false, error: 'no block' }, 400);
             const tip = chain[chain.length - 1];
-            const incoming = Object.assign({}, block, { txs: block.txs.map(t => {
-                const copy = Object.assign({}, t);
-                if (copy.data) { dataStore[copy.id] = copy.data; delete copy.data; }
-                return copy;
-            }) });
+            
+            for (const t of block.txs) {
+                if (t.data) dataStore[t.id] = t.data;
+            }
+            const incoming = block;
+
             if (incoming.index === tip.index + 1) {
                 const utxo = utxoFromChain();
                 const e = verifyBlock(incoming, tip, utxo);
@@ -508,7 +516,7 @@ const server = http.createServer(async (req, res) => {
             log('block stale', incoming.index, 'local tip', chain[chain.length - 1].index);
             return send(res, { ok: false, error: 'stale block' }, 400);
         }
-        if (req.method === 'GET' && p === '/mempool') return send(res, { mempool: mempool.map(stripTxData) });
+        if (req.method === 'GET' && p === '/mempool') return send(res, { mempool });
         res.writeHead(404);
         res.end('Not found');
     } catch (e) {
