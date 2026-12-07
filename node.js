@@ -239,7 +239,6 @@ function verifyTxAgainst(utxo, tx, seen) {
         outSum += out.amount;
     }
     if (outSum > inSum) return 'outputs exceed inputs';
-    if (txId(tx) !== tx.id) return 'bad tx id';
     const fee = Math.round((inSum - outSum) * 1e8) / 1e8;
     const need = minFeeFor(tx);
     if (fee < need) return 'fee too low, need ' + need + ' for ' + txSize(tx) + ' bytes';
@@ -256,7 +255,6 @@ function verifyBlock(block, prev, utxo) {
     if (block.txs[0].type !== 'coinbase') return 'first not coinbase';
     if (block.txs[0].amount !== Math.round((rewardAt(block.index) + block.fees) * 1e8) / 1e8) return 'bad coinbase amount';
     if (block.txs[0].to.length !== 64) return 'bad coinbase address';
-    if (txId(block.txs[0]) !== block.txs[0].id) return 'bad coinbase id';
     const expectedMemory = memoryHashFor(block.index, block.prev, block.ts, block.target, block.nonce);
     if (expectedMemory !== block.memoryHash) return 'bad memoryHash';
     if (blockHash(block) !== block.hash) return 'bad hash';
