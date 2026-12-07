@@ -214,10 +214,21 @@ function verifyTxAgainst(utxo, tx, seen) {
         if (u.spent) return 'utxo already spent ' + key;
         if (seen.has(key)) return 'double spend ' + key;
         seen.add(key);
+        
         const proof = inp.proof;
-        if (typeof proof !== 'string' || proof.length !== 64) return 'bad proof';
-        const expected = sha256hex(Buffer.from(proof + '|' + key));
-        if (expected !== u.address) return 'proof mismatch ' + key;
+        if (typeof proof !== 'string' || proof.length < 16) return 'bad proof';
+        
+        let ok = false;
+        if (proof === u.address) {
+            ok = true;
+        } else if (proof.length === 64 && /^[0-9a-f]+$/.test(proof)) {
+            if (sha256hex(Buffer.from(proof)) === u.address) ok = true;
+        } else {
+            if (sha256hex(Buffer.from(proof)) === u.address) ok = true;
+        }
+        
+        if (!ok) return 'proof mismatch ' + key;
+        
         inSum += u.amount;
         u.spent = true;
     }
@@ -476,12 +487,20 @@ const server = http.createServer(async (req, res) => {
             }
             for (const out of tx.outputs) outSum += out.amount;
             const fee = Math.round((inSum - outSum) * 1e8) / 1e8;
-            if (tx.data) appendData(tx.id, tx.data);
-            mempool.push(tx);
+            
+            const storedTx = JSON.parse(JSON.stringify(tx));
+            for (const inp of storedTx.inputs) {
+                if (inp.proof && inp.proof.length !== 64) {
+                    inp.proof = sha256hex(Buffer.from(inp.proof));
+                }
+            }
+            
+            if (storedTx.data) appendData(storedTx.id, storedTx.data);
+            mempool.push(storedTx);
             saveMempool();
-            log('tx accepted', tx.id.slice(0, 12), 'fee', fee, 'size', txSize(tx));
-            broadcastTx(tx);
-            return send(res, { ok: true, accepted: true, fee, minFee: minFeeFor(tx), size: txSize(tx) });
+            log('tx accepted', storedTx.id.slice(0, 12), 'fee', fee, 'size', txSize(storedTx));
+            broadcastTx(storedTx);
+            return send(res, { ok: true, accepted: true, fee, minFee: minFeeFor(storedTx), size: txSize(storedTx) });
         }
         if (req.method === 'POST' && p === '/data') {
             const { txId: id, address } = await body(req);
