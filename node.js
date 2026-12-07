@@ -221,10 +221,8 @@ function verifyTxAgainst(utxo, tx, seen) {
         let ok = false;
         if (proof === u.address) {
             ok = true;
-        } else if (proof.length === 64 && /^[0-9a-f]+$/.test(proof)) {
-            if (sha256hex(Buffer.from(proof)) === u.address) ok = true;
-        } else {
-            if (sha256hex(Buffer.from(proof)) === u.address) ok = true;
+        } else if (sha256hex(Buffer.from(proof)) === u.address) {
+            ok = true;
         }
         
         if (!ok) return 'proof mismatch ' + key;
@@ -494,13 +492,14 @@ const server = http.createServer(async (req, res) => {
                     inp.proof = sha256hex(Buffer.from(inp.proof));
                 }
             }
+            storedTx.id = txId(storedTx);
             
             if (storedTx.data) appendData(storedTx.id, storedTx.data);
             mempool.push(storedTx);
             saveMempool();
             log('tx accepted', storedTx.id.slice(0, 12), 'fee', fee, 'size', txSize(storedTx));
             broadcastTx(storedTx);
-            return send(res, { ok: true, accepted: true, fee, minFee: minFeeFor(storedTx), size: txSize(storedTx) });
+            return send(res, { ok: true, accepted: true, fee, minFee: minFeeFor(storedTx), size: txSize(storedTx), id: storedTx.id });
         }
         if (req.method === 'POST' && p === '/data') {
             const { txId: id, address } = await body(req);
