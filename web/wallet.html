@@ -8,97 +8,122 @@
 * { box-sizing: border-box; }
 body {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    max-width: 1000px; margin: 30px auto; padding: 0 16px 40px;
-    background: #1b1b1d; color: #d8d8dc; font-size: 14px; line-height: 1.5;
+    background: #1b1b1d; color: #d8d8dc; font-size: 13px; line-height: 1.4;
+    margin: 0; padding: 20px 0;
+    display: flex; justify-content: center;
 }
-h1 { font-size: 18px; margin: 0 0 18px; color: #f0f0f2; }
-h3 { font-size: 13px; margin: 16px 0 8px; color: #b8b8be; text-transform: uppercase; letter-spacing: 0.06em; }
-label { display: block; font-size: 12px; color: #9a9aa2; margin: 10px 0 4px; }
+.app {
+    width: 1000px;
+    background: #1b1b1d;
+    position: relative;
+}
+.warn {
+    background: #2a1e1e; border: 1px solid #4a2a2a; border-radius: 4px;
+    padding: 8px; margin-bottom: 12px; font-size: 12px; line-height: 1.4;
+}
+.warn b { color: #c94a4a; }
+.warn .white { color: #e6e6ea; }
+h3 { font-size: 12px; margin: 12px 0 6px; color: #b8b8be; text-transform: uppercase; letter-spacing: 0.06em; }
+label { display: block; font-size: 11px; color: #9a9aa2; margin: 8px 0 2px; }
 input, button {
-    width: 100%; padding: 9px 11px; margin: 4px 0; font-size: 13px; font-family: inherit;
-    background: #242427; color: #e6e6ea; border: 1px solid #34343a; border-radius: 6px; outline: none;
+    padding: 4px 6px; font-size: 12px; font-family: inherit;
+    background: #242427; color: #e6e6ea; border: 1px solid #34343a; border-radius: 4px; outline: none;
 }
 input:focus { border-color: #5a5a66; }
 input::placeholder { color: #7a7a82; }
 button { cursor: pointer; background: #2e2e34; border-color: #3a3a42; font-weight: 600; }
 button:hover:not(:disabled) { background: #38383f; border-color: #4a4a54; }
 button:disabled { cursor: not-allowed; opacity: 0.55; }
-hr { border: none; border-top: 1px solid #2c2c31; margin: 22px 0; }
-.layout { display: grid; grid-template-columns: 420px 1fr; gap: 24px; align-items: start; }
-.panel { background: #202024; border: 1px solid #2e2e34; border-radius: 8px; padding: 12px 14px; margin: 12px 0; }
-.panel div.row { display: flex; justify-content: space-between; padding: 3px 0; font-size: 13px; }
-.panel div.row span:first-child { color: #9a9aa2; }
-.panel div.row span:last-child { color: #f0f0f2; font-weight: 600; word-break: break-all; }
-.status { min-height: 1.2em; font-size: 12px; color: #9a9aa2; margin-top: 4px; }
+
+.layout { display: grid; grid-template-columns: 420px 540px; gap: 20px; align-items: start; }
+.left { width: 420px; }
+.right { width: 540px; }
+
+.node-row { margin-bottom: 8px; }
+.node-row input { width: 100%; }
+.addr-row { margin-bottom: 8px; }
+.addr-row input { width: 100%; }
+.bal-row { margin-bottom: 12px; display: flex; gap: 10px; }
+.bal-row input { width: 200px; }
+
+.btn-row { display: flex; gap: 6px; margin-bottom: 12px; }
+.btn-row button { flex: 1; height: 26px; }
+
+.status { min-height: 20px; font-size: 11px; color: #9a9aa2; margin-top: 4px; }
 .status.err { color: #e06b6b; }
 .status.ok { color: #6bc48a; }
-.mono { word-break: break-all; font-size: 12px; }
+.mono { word-break: break-all; }
+
 .scroll-box {
-    background: #151517; border: 1px solid #2a2a2f; border-radius: 8px;
-    padding: 10px 12px; font-size: 12px; color: #b8b8be;
+    background: #151517; border: 1px solid #2a2a2f; border-radius: 4px;
+    padding: 6px 8px; font-size: 11px; color: #b8b8be;
     overflow-y: auto; white-space: pre-wrap; word-break: break-all;
 }
 #utxo { height: 160px; }
 #history { height: 160px; }
 #history .data { color: #9a9aa2; font-style: italic; }
-.row { display: flex; gap: 8px; }
-.row button { flex: 1; }
-.hint { font-size: 11px; color: #7a7a82; margin-top: 2px; }
-.sort-row { display: flex; gap: 8px; margin: 8px 0; }
-.sort-row button { flex: 0 0 auto; width: auto; padding: 6px 12px; }
-.warn { background: #2a1e1e; border: 1px solid #4a2a2a; border-radius: 8px; padding: 10px 12px; margin: 0 0 16px; font-size: 12px; line-height: 1.45; }
-.warn b { color: #c94a4a; }
-.warn .white { color: #e6e6ea; }
 </style>
 </head>
 <body>
-<h1>RING Wallet</h1>
-<div class="warn">
-    <b>Warning:</b> <span class="white">This wallet uses one-time signatures. Each transfer consumes one key and cannot be reused. When keys run out, you must create a new wallet and move funds.</span><br>
-    <span class="white">Keys left: <span id="keysLeft">0</span> / 256</span><br>
-    <span class="white">To keep your balance safe, export the .ring file and keep the secret phrase offline.</span>
-</div>
-<label>Node URL</label>
-<input type="text" id="nodeUrl" value="http://localhost:3001">
-<div class="layout">
-    <div>
-        <div class="panel">
-            <div class="row"><span>Address</span><span id="addr" class="mono">—</span></div>
-            <div class="row"><span>Balance</span><span id="bal">0</span></div>
-            <div class="row"><span>Height</span><span id="height">0</span></div>
-            <div class="row"><span>Peers</span><span id="peers">0</span></div>
-            <div class="row"><span>Mempool</span><span id="mempool">0</span></div>
-        </div>
-        <div class="row">
-            <button onclick="newWallet()">New wallet</button>
-            <button onclick="refresh()">Refresh</button>
-            <button onclick="exportWallet()">Export .ring</button>
-        </div>
-        <hr>
-        <h3>Import wallet</h3>
-        <input type="file" id="importFile" accept=".ring,application/json">
-        <button onclick="importWallet()">Import .ring</button>
-        <div id="importStatus" class="status"></div>
-        <hr>
-        <h3>Send</h3>
-        <input type="text" id="to" placeholder="recipient address (64 hex)">
-        <input type="number" id="amount" placeholder="amount" min="0" step="any">
-        <input type="text" id="dataField" placeholder="data (max 32, a-z A-Z 0-9)" maxlength="32">
-        <div class="hint" id="feeHint">Fee 0.00001/byte (min 0.0001). Data is visible only to the recipient.</div>
-        <button id="sendBtn" onclick="send()">Send</button>
-        <div id="sendStatus" class="status"></div>
+<div class="app">
+    <div class="warn">
+        <b>Warning:</b> <span class="white">This wallet uses one-time signatures. Each transfer consumes one key and cannot be reused.</span><br>
+        <span class="white">When keys run out, you must create a new wallet and move funds.</span><br><br>
+        <span class="white">Keys left: <span id="keysLeft">0</span> / 256</span><br>
+        <span class="white">To keep your balance safe, export the .ring file and keep the secret phrase offline.</span>
     </div>
-    <div>
-        <h3>UTXO</h3>
-        <div id="utxo" class="scroll-box">no utxo</div>
-        <h3>History</h3>
-        <div class="sort-row">
-            <button onclick="setSort(true)">Sort ↑ (old→new)</button>
-            <button onclick="setSort(false)">Sort ↓ (new→old)</button>
+
+    <div class="layout">
+        <div class="left">
+            <div class="node-row">
+                <label>Node URL</label>
+                <input type="text" id="nodeUrl" value="http://localhost:3001">
+            </div>
+            <div class="addr-row">
+                <label>Address</label>
+                <input type="text" id="addr" class="mono" readonly>
+            </div>
+            <div class="bal-row">
+                <div>
+                    <label>Balance</label>
+                    <input type="text" id="bal" readonly value="0">
+                </div>
+            </div>
+            
+            <div class="btn-row">
+                <button onclick="newWallet()">New wallet</button>
+                <button onclick="refresh()">Refresh</button>
+                <button onclick="exportWallet()">Export</button>
+                <button onclick="importWallet()">Import</button>
+            </div>
+
+            <h3>Send</h3>
+            <input type="text" id="to" placeholder="recipient address (64 hex)" style="width: 100%;">
+            <div style="display: flex; gap: 6px; margin-top: 4px;">
+                <input type="number" id="amount" placeholder="amount" min="0" step="any" style="width: 140px;">
+                <input type="text" id="dataField" placeholder="data (max 32)" maxlength="32" style="width: 274px;">
+            </div>
+            <button id="sendBtn" onclick="send()" style="width: 120px; height: 26px; margin-top: 6px;">Send</button>
+            <div id="sendStatus" class="status"></div>
+            
+            <div style="height: 20px;"></div>
+            <div id="importStatus" class="status"></div>
         </div>
-        <div id="history" class="scroll-box">no transfers</div>
+
+        <div class="right">
+            <h3>UTXO</h3>
+            <div id="utxo" class="scroll-box">no utxo</div>
+            
+            <div class="btn-row" style="margin-top: 12px;">
+                <button onclick="setSort(true)" style="width: 110px; flex: none;">Sort old-new</button>
+                <button onclick="setSort(false)" style="width: 110px; flex: none;">Sort new-old</button>
+            </div>
+            
+            <div id="history" class="scroll-box" style="margin-top: 8px;">no transfers</div>
+        </div>
     </div>
 </div>
+
 <script>
 let phrase = null, address = null, busy = false;
 let treeCache = null;
@@ -275,7 +300,7 @@ async function newWallet() {
     phrase = randomPhrase();
     treeCache = null;
     address = await addressFromPhrase();
-    document.getElementById('addr').textContent = address;
+    document.getElementById('addr').value = address;
     setStatus('sendStatus', 'New wallet created. Save the secret phrase!', 'ok');
     alert('SECRET PHRASE (save it, otherwise you lose funds):\n\n' + phrase);
     refresh();
@@ -293,37 +318,38 @@ function exportWallet() {
 }
 
 async function importWallet() {
-    const f = document.getElementById('importFile');
-    if (!f.files || !f.files.length) { setStatus('importStatus', 'Choose .ring file', 'err'); return; }
-    try {
-        const text = await f.files[0].text();
-        const d = JSON.parse(text);
-        if (!d.phrase || !d.address) { setStatus('importStatus', 'Invalid file', 'err'); return; }
-        phrase = d.phrase; treeCache = null;
-        const addr = await addressFromPhrase();
-        if (addr !== d.address) { phrase = null; treeCache = null; setStatus('importStatus', 'Address mismatch', 'err'); return; }
-        address = addr;
-        document.getElementById('addr').textContent = address;
-        setStatus('importStatus', 'Imported', 'ok');
-        refresh();
-    } catch (e) { setStatus('importStatus', 'Error: ' + e.message, 'err'); }
+    const input = document.createElement('input');
+    input.type = 'file'; input.accept = '.ring,application/json';
+    input.onchange = async (e) => {
+        const f = e.target.files[0];
+        if (!f) { setStatus('importStatus', 'Choose .ring file', 'err'); return; }
+        try {
+            const text = await f.text();
+            const d = JSON.parse(text);
+            if (!d.phrase || !d.address) { setStatus('importStatus', 'Invalid file', 'err'); return; }
+            phrase = d.phrase; treeCache = null;
+            const addr = await addressFromPhrase();
+            if (addr !== d.address) { phrase = null; treeCache = null; setStatus('importStatus', 'Address mismatch', 'err'); return; }
+            address = addr;
+            document.getElementById('addr').value = address;
+            setStatus('importStatus', 'Imported', 'ok');
+            refresh();
+        } catch (e) { setStatus('importStatus', 'Error: ' + e.message, 'err'); }
+    };
+    input.click();
 }
 
 async function refresh() {
     if (!address) return;
     const s = await getJSON('/stats');
     if (s && s.ok) {
-        document.getElementById('height').textContent = s.height;
-        document.getElementById('peers').textContent = s.peers;
-        document.getElementById('mempool').textContent = s.mempool;
         if (typeof s.feePerByte === 'number') feePerByte = s.feePerByte;
         if (typeof s.minFee === 'number') minFee = s.minFee;
         if (typeof s.dataMax === 'number') dataMax = s.dataMax;
         document.getElementById('dataField').maxLength = dataMax;
-        document.getElementById('feeHint').textContent = 'Fee ' + feePerByte + '/byte (min ' + minFee + '). Data (max ' + dataMax + ', a-z A-Z 0-9) is visible only to the recipient.';
     }
     const b = await getJSON('/balance?address=' + encodeURIComponent(address));
-    if (b) document.getElementById('bal').textContent = b.balance;
+    if (b) document.getElementById('bal').value = b.balance;
     const u = await getJSON('/utxo?address=' + encodeURIComponent(address));
     const box = document.getElementById('utxo');
     box.innerHTML = '';
