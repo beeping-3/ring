@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RING Wallet</title>
+<style>
+* { box-sizing: border-box; }
+body {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    max-width: 1000px; margin: 30px auto; padding: 0 16px 40px;
+    background: #1b1b1d; color: #d8d8dc; font-size: 14px; line-height: 1.5;
+}
+h1 { font-size: 18px; margin: 0 0 18px; color: #f0f0f2; }
+h3 { font-size: 13px; margin: 16px 0 8px; color: #b8b8be; text-transform: uppercase; letter-spacing: 0.06em; }
+label { display: block; font-size: 12px; color: #9a9aa2; margin: 10px 0 4px; }
+input, button {
+    width: 100%; padding: 9px 11px; margin: 4px 0; font-size: 13px; font-family: inherit;
+    background: #242427; color: #e6e6ea; border: 1px solid #34343a; border-radius: 6px; outline: none;
+}
+input:focus { border-color: #5a5a66; }
+input::placeholder { color: #7a7a82; }
+button { cursor: pointer; background: #2e2e34; border-color: #3a3a42; font-weight: 600; }
+button:hover:not(:disabled) { background: #38383f; border-color: #4a4a54; }
+button:disabled { cursor: not-allowed; opacity: 0.55; }
+hr { border: none; border-top: 1px solid #2c2c31; margin: 22px 0; }
+.layout { display: grid; grid-template-columns: 420px 1fr; gap: 24px; align-items: start; }
+.panel { background: #202024; border: 1px solid #2e2e34; border-radius: 8px; padding: 12px 14px; margin: 12px 0; }
+.panel div.row { display: flex; justify-content: space-between; padding: 3px 0; font-size: 13px; }
+.panel div.row span:first-child { color: #9a9aa2; }
+.panel div.row span:last-child { color: #f0f0f2; font-weight: 600; word-break: break-all; }
+.status { min-height: 1.2em; font-size: 12px; color: #9a9aa2; margin-top: 4px; }
+.status.err { color: #e06b6b; }
+.status.ok { color: #6bc48a; }
+.mono { word-break: break-all; font-size: 12px; }
+.scroll-box {
+    background: #151517; border: 1px solid #2a2a2f; border-radius: 8px;
+    padding: 10px 12px; font-size: 12px; color: #b8b8be;
+    overflow-y: auto; white-space: pre-wrap; word-break: break-all;
+}
+#utxo { height: 160px; }
+#history { height: 160px; }
+#history .data { color: #9a9aa2; font-style: italic; }
+.row { display: flex; gap: 8px; }
+.row button { flex: 1; }
+.hint { font-size: 11px; color: #7a7a82; margin-top: 2px; }
+.sort-row { display: flex; gap: 8px; margin: 8px 0; }
+.sort-row button { flex: 0 0 auto; width: auto; padding: 6px 12px; }
+</style>
+</head>
+<body>
+<h1>RING Wallet</h1>
+<label>Node URL</label>
+<input type="text" id="nodeUrl" value="http://localhost:3001">
+<div class="layout">
+    <div>
+        <div class="panel">
+            <div class="row"><span>Address</span><span id="addr" class="mono">—</span></div>
+            <div class="row"><span>Balance</span><span id="bal">0</span></div>
+            <div class="row"><span>Height</span><span id="height">0</span></div>
+            <div class="row"><span>Peers</span><span id="peers">0</span></div>
+            <div class="row"><span>Mempool</span><span id="mempool">0</span></div>
+        </div>
+        <div class="row">
+            <button onclick="newWallet()">New wallet</button>
+            <button onclick="refresh()">Refresh</button>
+            <button onclick="exportWallet()">Export .ring</button>
+        </div>
+        <hr>
+        <h3>Import wallet</h3>
+        <input type="file" id="importFile" accept=".ring,application/json">
+        <button onclick="importWallet()">Import .ring</button>
+        <div id="importStatus" class="status"></div>
+        <hr>
+        <h3>Send</h3>
+        <input type="text" id="to" placeholder="recipient address (64 hex)">
+        <input type="number" id="amount" placeholder="amount" min="0" step="any">
+        <input type="text" id="dataField" placeholder="data (max 32, a-z A-Z 0-9)" maxlength="32">
+        <div class="hint" id="feeHint">Fee 0.00001/byte (min 0.0001). Signed with a Merkle tree of 512 one-time sha256 keys — each spend uses a fresh key, the secret never leaves the wallet.</div>
+        <button id="sendBtn" onclick="send()">Send</button>
+        <div id="sendStatus" class="status"></div>
+    </div>
+    <div>
+        <h3>UTXO</h3>
+        <div id="utxo" class="scroll-box">no utxo</div>
+        <h3>History</h3>
+        <div class="sort-row">
+            <button onclick="setSort(true)">Sort ↑ (old→new)</button>
+            <button onclick="setSort(false)">Sort ↓ (new→old)</button>
+        </div>
+        <div id="history" class="scroll-box">no transfers</div>
+    </div>
+</div>
+<script>
+let phrase = null, address = null, busy = false;
+let treeCache = null; // { phrase, roots, levels, address }
+let feePerByte = 0.00001, minFee = 0.0001, dataMax = 32;
+let sortAsc = false;
+
+function setStatus(id, msg, kind) {
+    const el = document.getElementById(id);
+    el.textContent = msg || '';
+    el.className = 'status' + (kind ? ' ' + kind : '');
+}
+
+function nodeUrl() { return document.getElementById('nodeUrl').value.replace(/\/+$/, ''); }
+
+async function getJSON(path) {
+    try { return await (await fetch(nodeUrl() + path, { signal: AbortSignal.timeout(5000) })).json(); }
+    catch (e) { return null; }
+}
+
+async function postJSON(path, body) {
+    try {
+        const r = await fetch(nodeUrl() + path, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body), signal: AbortSignal.timeout(10000)
+        });
+        return await r.json();
+    } catch (e) { return null; }
+}
+
+async function sha256hex(str) {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function hexToBytes(h) {
+    const out = new Uint8Array(h.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(h.substr(i * 2, 2), 16);
+    return out;
+}
+function bytesToHex(b) {
+    return Array.from(b).map(x => x.toString(16).padStart(2, '0')).join('');
+}
+async function sha256bytes(data) {
+    return new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+}
+function concatBytes(a, b) {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0); out.set(b, a.length);
+    return out;
+}
+
+// ---- Merkle tree of one-time WOTS keys (MSS), sha256 only ----
+// Address = sha256 of the tree root over 16 subtrees x 32 one-time keys = 512 spends.
+// Each tx is signed with the next unused one-time key + a merkle proof binding it to the address.
+const SUB_LEAVES = 32, TOP_SUBS = 16, SUB_DEPTH = 5, TOP_DEPTH = 4;
+const OTS_CHAINS = 64, OTS_LEN = 16, OTS_VAL = 16;
+const TOTAL_KEYS = SUB_LEAVES * TOP_SUBS;
+
+async function otsChainVal(idx, i, steps) {
+    let v = await sha256bytes(new TextEncoder().encode(phrase + ':' + idx + ':' + i + ':0'));
+    v = v.slice(0, OTS_VAL);
+    for (let k = 0; k < steps; k++) v = (await sha256bytes(v)).slice(0, OTS_VAL);
+    return v;
+}
+async function leafPubBytes(idx) {
+    const vals = await Promise.all(Array.from({ length: OTS_CHAINS }, (_, j) => otsChainVal(idx, j, OTS_LEN)));
+    const out = new Uint8Array(OTS_CHAINS * OTS_VAL);
+    vals.forEach((v, j) => out.set(v, j * OTS_VAL));
+    return out;
+}
+async function leafHashBytes(idx) {
+    return new Uint8Array(await crypto.subtle.digest('SHA-256', await leafPubBytes(idx)));
+}
+async function buildLevels(leaves) {
+    const levels = [leaves.slice()];
+    while (levels[levels.length - 1].length > 1) {
+        const cur = levels[levels.length - 1];
+        const next = [];
+        for (let i = 0; i < cur.length; i += 2) {
+            next.push(await sha256bytes(concatBytes(cur[i], cur[i + 1])));
+        }
+        levels.push(next);
+    }
+    return levels;
+}
+async function subtreeRootHex(t) {
+    const leaves = await Promise.all(Array.from({ length: SUB_LEAVES }, (_, k) => leafHashBytes(t * SUB_LEAVES + k)));
+    const levels = await buildLevels(leaves);
+    return bytesToHex(levels[levels.length - 1][0]);
+}
+async function buildTree() {
+    if (treeCache && treeCache.phrase === phrase) return treeCache;
+    const roots = await Promise.all(Array.from({ length: TOP_SUBS }, (_, t) => subtreeRootHex(t)));
+    const levels = await buildLevels(roots.map(hexToBytes));
+    const addr = bytesToHex(await sha256bytes(levels[levels.length - 1][0]));
+    treeCache = { phrase, roots, levels, address: addr };
+    return treeCache;
+}
+async function addressFromPhrase() {
+    return (await buildTree()).address;
+}
+async function merkleProof(idx) {
+    const tree = await buildTree();
+    const t = Math.floor(idx / SUB_LEAVES), k = idx % SUB_LEAVES;
+    const leaves = await Promise.all(Array.from({ length: SUB_LEAVES }, (_, j) => leafHashBytes(t * SUB_LEAVES + j)));
+    const levels = await buildLevels(leaves);
+    const proof = [];
+    for (let i = 0; i < SUB_DEPTH; i++) {
+        proof.push(bytesToHex(levels[i][(k >> i) ^ 1]));
+    }
+    for (let i = 0; i < TOP_DEPTH; i++) {
+        proof.push(bytesToHex(tree.levels[i][(t >> i) ^ 1]));
+    }
+    return proof.join('');
+}
+async function wotsSignLeaf(idx, digest) {
+    const parts = [];
+    for (let j = 0; j < OTS_CHAINS; j++) {
+        const b = digest[j >> 1];
+        const digit = (j & 1) === 0 ? b >> 4 : b & 15;
+        parts.push(otsChainVal(idx, j, digit));
+    }
+    const vals = await Promise.all(parts);
+    return bytesToHex(concatBytes(...vals));
+}
+// recompute the address root from a published (pub, mproof, pubIdx) to detect used one-time keys
+async function rootFromTxParts(pubHex, mproofHex, pubIdx) {
+    let h = await sha256bytes(hexToBytes(pubHex));
+    const mp = hexToBytes(mproofHex);
+    for (let i = 0; i < SUB_DEPTH; i++) {
+        const p = mp.slice(i * 32, i * 32 + 32);
+        h = await sha256bytes(((pubIdx >> i) & 1) === 0 ? concatBytes(h, p) : concatBytes(p, h));
+    }
+    const t = Math.floor(pubIdx / SUB_LEAVES);
+    for (let i = 0; i < TOP_DEPTH; i++) {
+        const p = mp.slice((SUB_DEPTH + i) * 32, (SUB_DEPTH + i) * 32 + 32);
+        h = await sha256bytes(((t >> i) & 1) === 0 ? concatBytes(h, p) : concatBytes(p, h));
+    }
+    return bytesToHex(h);
+}
+async function scanUsedPubIdx() {
+    const used = new Set();
+    const chain = await getJSON('/chain');
+    const mp = await getJSON('/mempool');
+    const txs = [];
+    if (chain && Array.isArray(chain.chain)) for (const b of chain.chain) for (const tx of b.txs) if (tx.type === 'transfer') txs.push(tx);
+    if (mp && Array.isArray(mp.mempool)) for (const tx of mp.mempool) if (tx.type === 'transfer') txs.push(tx);
+    for (const tx of txs) {
+        if (!tx.pub || !tx.mproof || !Number.isInteger(tx.pubIdx) || used.has(tx.pubIdx)) continue;
+        if ((await rootFromTxParts(tx.pub, tx.mproof, tx.pubIdx)) === address) used.add(tx.pubIdx);
+    }
+    return used;
+}
+
+function randomPhrase() {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function setSort(asc) {
+    sortAsc = asc;
+    renderHistory();
+}
+
+async function newWallet() {
+    phrase = randomPhrase();
+    treeCache = null;
+    address = await addressFromPhrase();
+    document.getElementById('addr').textContent = address;
+    setStatus('sendStatus', 'New wallet created. Save the secret phrase!', 'ok');
+    alert('SECRET PHRASE (save it, otherwise you lose funds):\n\n' + phrase);
+    refresh();
+}
+
+function exportWallet() {
+    if (!phrase || !address) { setStatus('sendStatus', 'No wallet', 'err'); return; }
+    const data = { type: 'ring-wallet', version: 1, address, phrase };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = address.slice(0, 12) + '.ring';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+}
+
+async function importWallet() {
+    const f = document.getElementById('importFile');
+    if (!f.files || !f.files.length) { setStatus('importStatus', 'Choose .ring file', 'err'); return; }
+    try {
+        const text = await f.files[0].text();
+        const d = JSON.parse(text);
+        if (!d.phrase || !d.address) { setStatus('importStatus', 'Invalid file', 'err'); return; }
+        phrase = d.phrase; treeCache = null;
+        const addr = await addressFromPhrase();
+        if (addr !== d.address) { phrase = null; treeCache = null; setStatus('importStatus', 'Address mismatch', 'err'); return; }
+        address = addr;
+        document.getElementById('addr').textContent = address;
+        setStatus('importStatus', 'Imported', 'ok');
+        refresh();
+    } catch (e) { setStatus('importStatus', 'Error: ' + e.message, 'err'); }
+}
+
+async function refresh() {
+    if (!address) return;
+    const s = await getJSON('/stats');
+    if (s && s.ok) {
+        document.getElementById('height').textContent = s.height;
+        document.getElementById('peers').textContent = s.peers;
+        document.getElementById('mempool').textContent = s.mempool;
+        if (typeof s.feePerByte === 'number') feePerByte = s.feePerByte;
+        if (typeof s.minFee === 'number') minFee = s.minFee;
+        if (typeof s.dataMax === 'number') dataMax = s.dataMax;
+        document.getElementById('dataField').maxLength = dataMax;
+        document.getElementById('feeHint').textContent = 'Fee ' + feePerByte + '/byte (min ' + minFee + '). Data (max ' + dataMax + ', a-z A-Z 0-9) is visible only to the recipient.';
+    }
+    const b = await getJSON('/balance?address=' + encodeURIComponent(address));
+    if (b) document.getElementById('bal').textContent = b.balance;
+    const u = await getJSON('/utxo?address=' + encodeURIComponent(address));
+    const box = document.getElementById('utxo');
+    box.innerHTML = '';
+    if (u && Array.isArray(u.utxo)) {
+        if (!u.utxo.length) box.textContent = 'no utxo';
+        else {
+            const lines = [];
+            for (const x of u.utxo) lines.push(x.key + ' -> ' + x.amount);
+            box.textContent = lines.join('\n');
+        }
+    }
+    await renderHistory();
+}
+
+async function renderHistory() {
+    const box = document.getElementById('history');
+    box.innerHTML = '';
+    if (!address) return;
+    const chain = await getJSON('/chain');
+    const mp = await getJSON('/mempool');
+    if (!chain && !mp) return;
+    
+    const rows = [];
+    if (chain && Array.isArray(chain.chain)) {
+        for (const b of chain.chain) {
+            for (const tx of b.txs) {
+                if (tx.type !== 'transfer') continue;
+                if (tx.to === address || (tx.outputs && tx.outputs.some(o => o.address === address))) {
+                    rows.push({ tx, block: b.index });
+                }
+            }
+        }
+    }
+    if (mp && Array.isArray(mp.mempool)) {
+        for (const tx of mp.mempool) {
+            if (tx.type !== 'transfer') continue;
+            if (tx.to === address || (tx.outputs && tx.outputs.some(o => o.address === address))) {
+                rows.push({ tx, block: -1 });
+            }
+        }
+    }
+    
+    rows.sort((a, b) => sortAsc ? a.block - b.block : b.block - a.block);
+    const seen = new Set();
+    const lines = [];
+    for (const { tx, block } of rows) {
+        if (seen.has(tx.id)) continue;
+        seen.add(tx.id);
+        let line;
+        const where = block < 0 ? 'mempool' : 'block ' + block;
+        if (tx.to === address && tx.outputs) {
+            const out = tx.outputs.find(o => o.address === address);
+            line = where + ' | in: +' + (out ? out.amount : '?');
+        } else {
+            const out = tx.outputs ? tx.outputs.find(o => o.address !== address) : null;
+            line = where + ' | out: -' + (out ? out.amount : '?');
+        }
+        lines.push(line);
+        if (tx.data) {
+            const r = await postJSON('/data', { txId: tx.id, address });
+            if (r && r.ok && r.data) lines.push('    data: ' + r.data);
+        }
+    }
+    if (!lines.length) box.textContent = 'no transfers';
+    else box.textContent = lines.join('\n');
+}
+
+function canonTx(tx) {
+    const inputs = (tx.inputs || []).map(i => (i.tx || '') + ':' + i.index).join(',');
+    const outputs = (tx.outputs || []).map(o => o.address + ':' + o.amount).join(',');
+    return tx.type + '|' + (tx.from || '') + '|' + (tx.to || '') + '|' +
+        (typeof tx.amount === 'number' ? tx.amount : '') + '|' + (tx.nonce || '') + '|' +
+        inputs + '|' + outputs + '|' + (tx.data || '');
+}
+async function buildTxId(tx) {
+    return await sha256hex(canonTx(tx));
+}
+
+async function send() {
+    if (busy) return;
+    if (!phrase || !address) { setStatus('sendStatus', 'No wallet', 'err'); return; }
+    const to = document.getElementById('to').value.trim();
+    const amount = Math.round(parseFloat(document.getElementById('amount').value) * 1e8) / 1e8;
+    const data = document.getElementById('dataField').value.trim();
+    
+    if (!to || to.length !== 64) { setStatus('sendStatus', 'Bad recipient', 'err'); return; }
+    if (!Number.isFinite(amount) || amount <= 0) { setStatus('sendStatus', 'Bad amount', 'err'); return; }
+    if (data && (data.length > dataMax || !/^[a-zA-Z0-9]+$/.test(data))) {
+        setStatus('sendStatus', 'Data: max ' + dataMax + ' chars, a-z A-Z 0-9 only', 'err'); return;
+    }
+    
+    busy = true;
+    document.getElementById('sendBtn').disabled = true;
+    setStatus('sendStatus', 'Sending...', '');
+    
+    try {
+        const u = await getJSON('/utxo?address=' + encodeURIComponent(address));
+        if (!u || !Array.isArray(u.utxo) || !u.utxo.length) { setStatus('sendStatus', 'No UTXO', 'err'); return; }
+
+        setStatus('sendStatus', 'Building signature...', '');
+        const pubIdxUsed = await scanUsedPubIdx();
+        let pubIdx = -1;
+        for (let i = 0; i < TOTAL_KEYS; i++) { if (!pubIdxUsed.has(i)) { pubIdx = i; break; } }
+        if (pubIdx < 0) { setStatus('sendStatus', 'One-time keys exhausted for this address — create a new wallet and move funds', 'err'); return; }
+        const pub = bytesToHex(await leafPubBytes(pubIdx));
+        const mproof = await merkleProof(pubIdx);
+
+        let inputs = [];
+        let sum = 0;
+        let tx = null;
+        let fee = 0;
+        let change = 0;
+
+        for (const x of u.utxo) {
+            const parts = x.key.split(':');
+            inputs.push({ tx: parts[0], index: parseInt(parts[1], 10) });
+            sum += x.amount;
+
+            let currentSize = 0;
+            let iterations = 0;
+
+            while (iterations < 5) {
+                iterations++;
+                const changeOut = change > 0 ? [{ address: address, amount: change }] : [];
+                tx = {
+                    type: 'transfer',
+                    inputs: inputs.slice(),
+                    outputs: [{ address: to, amount }].concat(changeOut),
+                    pub: pub,
+                    sig: '0'.repeat(2048),
+                    mproof: mproof,
+                    pubIdx: pubIdx,
+                    id: '',
+                    data: data || undefined
+                };
+
+                tx.id = await buildTxId(tx);
+                const size = JSON.stringify(tx).length;
+                const targetFee = Math.max(minFee, Math.round(feePerByte * size * 1e8) / 1e8);
+
+                if (targetFee === fee && change >= 0 && currentSize === size) break;
+
+                fee = targetFee;
+                currentSize = size;
+                change = Math.round((sum - amount - fee) * 1e8) / 1e8;
+            }
+
+            if (sum >= amount + fee) break;
+        }
+
+        if (!tx || change < 0 || sum < amount + fee) {
+            setStatus('sendStatus', 'Insufficient funds (need ' + (amount + fee) + ')', 'err');
+            return;
+        }
+
+        tx.sig = await wotsSignLeaf(pubIdx, await sha256bytes(new TextEncoder().encode(canonTx(tx))));
+        tx.id = await buildTxId(tx);
+
+        const r = await postJSON('/tx', { tx });
+        if (!r) { setStatus('sendStatus', 'Node unreachable', 'err'); return; }
+        if (!r.ok) { setStatus('sendStatus', 'Rejected: ' + r.error, 'err'); return; }
+        
+        setStatus('sendStatus', 'Sent, fee ' + (r.fee || fee) + ', size ' + (r.size || '?') + ' bytes', 'ok');
+        
+        document.getElementById('amount').value = '';
+        document.getElementById('dataField').value = '';
+        refresh();
+        
+    } finally {
+        busy = false;
+        document.getElementById('sendBtn').disabled = false;
+    }
+}
+
+setInterval(() => { if (address) refresh(); }, 15000);
+</script>
+</body>
+</html>

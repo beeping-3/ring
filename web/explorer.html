@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RING Explorer</title>
+<style>
+* { box-sizing: border-box; }
+body {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    max-width: 1100px; margin: 0 auto; padding: 0 16px 40px;
+    background: #1b1b1d; color: #d8d8dc; font-size: 13px; line-height: 1.5;
+}
+header { padding: 16px 0 8px; border-bottom: 1px solid #2c2c31; margin-bottom: 16px; }
+h1 { font-size: 18px; margin: 0; color: #f0f0f2; display: inline-block; }
+h1 span { color: #7a7a82; font-weight: 400; }
+.node-row { display: flex; gap: 8px; margin-top: 12px; }
+.node-row label { color: #9a9aa2; font-size: 12px; align-self: center; }
+.node-row input {
+    flex: 1; padding: 9px 11px; font-size: 13px; font-family: inherit;
+    background: #242427; color: #e6e6ea; border: 1px solid #34343a; border-radius: 6px; outline: none;
+}
+.node-row input:focus { border-color: #5a5a66; }
+.node-row button {
+    padding: 9px 16px; background: #2e2e34; color: #e6e6ea;
+    border: 1px solid #3a3a42; border-radius: 6px; cursor: pointer; font-weight: 600;
+}
+.node-row button:hover { background: #38383f; }
+.search { display: flex; gap: 8px; margin-top: 8px; }
+.search input {
+    flex: 1; padding: 9px 11px; font-size: 13px; font-family: inherit;
+    background: #242427; color: #e6e6ea; border: 1px solid #34343a; border-radius: 6px; outline: none;
+}
+.search input::placeholder { color: #7a7a82; }
+.search button {
+    padding: 9px 16px; background: #2e2e34; color: #e6e6ea;
+    border: 1px solid #3a3a42; border-radius: 6px; cursor: pointer; font-weight: 600;
+}
+.search button:hover { background: #38383f; }
+.nav { margin: 12px 0; }
+.nav a { color: #9a9aa2; text-decoration: none; margin-right: 16px; cursor: pointer; }
+.nav a:hover { color: #f0f0f2; }
+.nav a.active { color: #f0f0f2; border-bottom: 1px solid #f0f0f2; padding-bottom: 2px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
+.section { margin-bottom: 24px; }
+.section h3 {
+    font-size: 12px; font-weight: 700; color: #b8b8be; text-transform: uppercase;
+    letter-spacing: 0.08em; margin: 0 0 8px; padding-bottom: 6px; border-bottom: 1px solid #2c2c31;
+}
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th { text-align: left; color: #7a7a82; font-weight: 600; padding: 6px 8px; border-bottom: 1px solid #2c2c31; }
+td { padding: 6px 8px; border-bottom: 1px solid #232328; color: #c8c8ce; }
+tr:hover td { background: #232328; cursor: pointer; }
+.mono { word-break: break-all; }
+.green { color: #6bc48a; }
+.red { color: #e06b6b; }
+.gray { color: #7a7a82; }
+.card { background: #202024; border: 1px solid #2e2e34; border-radius: 8px; padding: 14px 16px; margin-bottom: 12px; }
+.card div.row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 13px; border-bottom: 1px solid #232328; }
+.card div.row:last-child { border-bottom: none; }
+.card div.row span:first-child { color: #9a9aa2; }
+.card div.row span:last-child { color: #f0f0f2; font-weight: 600; word-break: break-all; text-align: right; }
+.empty { color: #7a7a82; padding: 12px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+    <h1>RING <span>Explorer</span></h1>
+    <div class="node-row">
+        <label>Node URL</label>
+        <input type="text" id="nodeUrl" placeholder="http://host:port">
+        <button onclick="setNode()">Set</button>
+    </div>
+    <div class="search">
+        <input type="text" id="q" placeholder="search: block height, block hash, txid, or address" onkeydown="if(event.key==='Enter') doSearch()">
+        <button onclick="doSearch()">Search</button>
+    </div>
+    <div class="nav">
+        <a id="nav-home" class="active" onclick="go('#/')">Home</a>
+        <a id="nav-blocks" onclick="go('#/blocks')">Blocks</a>
+        <a id="nav-txs" onclick="go('#/txs')">Transactions</a>
+        <a id="nav-peers" onclick="go('#/peers')">Peers</a>
+        <a id="nav-logs" onclick="go('#/logs')">Logs</a>
+    </div>
+</header>
+
+<main id="main"></main>
+
+<script>
+let node = localStorage.getItem('ring.node') || 'http://localhost:3001';
+document.getElementById('nodeUrl').value = node;
+
+function setNode() {
+    const v = document.getElementById('nodeUrl').value.trim().replace(/\/+$/, '');
+    if (!v) return;
+    node = v;
+    try { localStorage.setItem('ring.node', node); } catch (e) {}
+    go('#/');
+    route();
+}
+
+async function getJSON(path) {
+    try { return await (await fetch(node + path, { signal: AbortSignal.timeout(5000) })).json(); }
+    catch (e) { return null; }
+}
+
+function short(h) { return h ? h.slice(0, 12) + '…' : '—'; }
+function shortAddr(h) { return h ? h.slice(0, 8) + '…' + h.slice(-6) : '—'; }
+function age(ts) {
+    const s = Math.floor((Date.now() - ts) / 1000);
+    if (s < 60) return s + 's ago';
+    if (s < 3600) return Math.floor(s / 60) + 'm ago';
+    if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+    return Math.floor(s / 86400) + 'd ago';
+}
+function fmt(n) { return (Math.round(n * 1e8) / 1e8).toString(); }
+
+function setActiveNav(id) {
+    for (const a of document.querySelectorAll('.nav a')) a.classList.remove('active');
+    const el = document.getElementById('nav-' + id);
+    if (el) el.classList.add('active');
+}
+
+function go(hash) {
+    location.hash = hash;
+}
+
+function doSearch() {
+    const q = document.getElementById('q').value.trim();
+    if (!q) return;
+    if (/^\d+$/.test(q)) return go('#/block/' + q);
+    if (/^[0-9a-f]{64}$/.test(q)) return go('#/tx/' + q);
+    if (q.startsWith('http')) { document.getElementById('nodeUrl').value = q; setNode(); return; }
+    return go('#/address/' + q);
+}
+
+window.addEventListener('hashchange', route);
+
+function route() {
+    const h = location.hash || '#/';
+    const parts = h.replace('#/', '').split('/');
+    if (parts[0] === '' || parts[0] === 'home') renderHome();
+    else if (parts[0] === 'blocks') renderBlocks();
+    else if (parts[0] === 'txs') renderTxs();
+    else if (parts[0] === 'peers') renderPeers();
+    else if (parts[0] === 'logs') renderLogs();
+    else if (parts[0] === 'block' && parts[1]) renderBlock(parseInt(parts[1], 10));
+    else if (parts[0] === 'tx' && parts[1]) renderTx(parts[1]);
+    else if (parts[0] === 'address' && parts[1]) renderAddress(parts[1]);
+    else renderHome();
+}
+
+async function renderHome() {
+    setActiveNav('home');
+    const s = await getJSON('/stats');
+    if (!s || !s.ok) { document.getElementById('main').innerHTML = '<div class="card empty">node unreachable</div>'; return; }
+    const chain = await getJSON('/chain');
+    const recentBlocks = (chain && chain.chain) ? chain.chain.slice(-10).reverse() : [];
+    const recentTxs = [];
+    if (chain && chain.chain) {
+        for (let i = chain.chain.length - 1; i >= 0 && recentTxs.length < 10; i--) {
+            const b = chain.chain[i];
+            for (let j = b.txs.length - 1; j >= 1 && recentTxs.length < 10; j--) {
+                recentTxs.push({ tx: b.txs[j], block: b.index });
+            }
+        }
+    }
+    document.getElementById('main').innerHTML =
+        '<div class="card">' +
+        '<div class="row"><span>Height</span><span>' + s.height + '</span></div>' +
+        '<div class="row"><span>Tip hash</span><span class="mono">' + s.tipHash + '</span></div>' +
+        '<div class="row"><span>Target</span><span class="mono">' + s.target + '</span></div>' +
+        '<div class="row"><span>Peers</span><span>' + s.peers + '</span></div>' +
+        '<div class="row"><span>Mempool</span><span>' + s.mempool + '</span></div>' +
+        '<div class="row"><span>Total emitted</span><span>' + fmt(s.totalEmitted) + ' RING</span></div>' +
+        '<div class="row"><span>Next reward</span><span>' + s.nextReward + ' RING</span></div>' +
+        '<div class="row"><span>Block time target</span><span>' + s.targetBlockTime + 's</span></div>' +
+        '</div>' +
+        '<div class="two">' +
+        '<div class="section"><h3>Recent blocks</h3>' + blocksTable(recentBlocks) + '</div>' +
+        '<div class="section"><h3>Recent transactions</h3>' + txsTable(recentTxs) + '</div>' +
+        '</div>';
+}
+
+function blocksTable(blocks) {
+    if (!blocks.length) return '<div class="empty">no blocks</div>';
+    let rows = '';
+    for (const b of blocks) {
+        const cb = b.txs[0];
+        rows += '<tr onclick="go(\'#/block/' + b.index + '\')">' +
+            '<td>#' + b.index + '</td>' +
+            '<td class="gray">' + age(b.ts) + '</td>' +
+            '<td>' + b.txs.length + '</td>' +
+            '<td class="mono">' + short(cb ? cb.to : '?') + '</td>' +
+            '<td>' + fmt(cb ? cb.amount : 0) + '</td>' +
+            '</tr>';
+    }
+    return '<table><thead><tr><th>Height</th><th>Age</th><th>Txs</th><th>Miner</th><th>Reward</th></tr></thead><tbody>' + rows + '</tbody></table>';
+}
+
+function txsTable(txs) {
+    if (!txs.length) return '<div class="empty">no transactions</div>';
+    let rows = '';
+    for (const { tx, block } of txs) {
+        const outs = (tx.outputs || []).map(o => shortAddr(o.address) + ':' + fmt(o.amount)).join(', ');
+        rows += '<tr onclick="go(\'#/tx/' + tx.id + '\')">' +
+            '<td class="mono">' + short(tx.id) + '</td>' +
+            '<td class="mono">' + (outs || '—') + '</td>' +
+            '<td class="gray">#' + block + '</td>' +
+            '</tr>';
+    }
+    return '<table><thead><tr><th>Txid</th><th>Outputs</th><th>Block</th></tr></thead><tbody>' + rows + '</tbody></table>';
+}
+
+async function renderBlocks() {
+    setActiveNav('blocks');
+    const c = await getJSON('/chain');
+    if (!c || !c.chain) { document.getElementById('main').innerHTML = '<div class="card empty">node unreachable</div>'; return; }
+    const blocks = c.chain.slice(-50).reverse();
+    document.getElementById('main').innerHTML =
+        '<div class="section"><h3>Last 50 blocks</h3>' + blocksTable(blocks) + '</div>';
+}
+
+async function renderTxs() {
+    setActiveNav('txs');
+    const c = await getJSON('/chain');
+    if (!c || !c.chain) { document.getElementById('main').innerHTML = '<div class="card empty">node unreachable</div>'; return; }
+    const txs = [];
+    for (let i = c.chain.length - 1; i >= 0 && txs.length < 50; i--) {
+        const b = c.chain[i];
+        for (let j = b.txs.length - 1; j >= 1 && txs.length < 50; j--) {
+            txs.push({ tx: b.txs[j], block: b.index });
+        }
+    }
+    document.getElementById('main').innerHTML =
+        '<div class="section"><h3>Last 50 transactions</h3>' + txsTable(txs) + '</div>';
+}
+
+async function renderPeers() {
+    setActiveNav('peers');
+    const p = await getJSON('/peers');
+    let rows = '';
+    if (p && Array.isArray(p.peers)) {
+        if (!p.peers.length) rows = '<div class="empty">no peers</div>';
+        else for (const peer of p.peers) rows += '<div class="card"><div class="row"><span class="mono">' + peer + '</span></div></div>';
+    }
+    document.getElementById('main').innerHTML = '<div class="section"><h3>Peers</h3>' + rows + '</div>';
+}
+
+function renderLogs() {
+    setActiveNav('logs');
+    document.getElementById('main').innerHTML =
+        '<div class="section"><h3>Logs</h3><div class="card empty">no logs endpoint on this node</div></div>';
+}
+
+async function renderBlock(idx) {
+    const c = await getJSON('/chain');
+    if (!c || !c.chain) { document.getElementById('main').innerHTML = '<div class="card empty">node unreachable</div>'; return; }
+    const b = c.chain.find(x => x.index === idx);
+    if (!b) { document.getElementById('main').innerHTML = '<div class="card empty">block not found</div>'; return; }
+    const cb = b.txs[0];
+    let txRows = '';
+    for (let i = 0; i < b.txs.length; i++) {
+        const tx = b.txs[i];
+        if (tx.type === 'coinbase') {
+            txRows += '<tr onclick="go(\'#/tx/' + tx.id + '\')"><td><span class="green">coinbase</span></td><td>+ ' + fmt(tx.amount) + '</td></tr>';
+        } else {
+            const outs = (tx.outputs || []).map(o => shortAddr(o.address) + ':' + fmt(o.amount)).join(', ');
+            txRows += '<tr onclick="go(\'#/tx/' + tx.id + '\')"><td><span class="mono">' + short(tx.id) + '</span></td><td>' + outs + '</td></tr>';
+        }
+    }
+    document.getElementById('main').innerHTML =
+        '<div class="card">' +
+        '<div class="row"><span>Height</span><span>' + b.index + '</span></div>' +
+        '<div class="row"><span>Hash</span><span class="mono">' + b.hash + '</span></div>' +
+        '<div class="row"><span>Prev</span><span class="mono">' + b.prev + '</span></div>' +
+        '<div class="row"><span>Time</span><span>' + new Date(b.ts).toLocaleString() + '</span></div>' +
+        '<div class="row"><span>Nonce</span><span>' + b.nonce + '</span></div>' +
+        '<div class="row"><span>Target</span><span class="mono">' + b.target + '</span></div>' +
+        '<div class="row"><span>Memory hash</span><span class="mono">' + b.memoryHash + '</span></div>' +
+        '<div class="row"><span>Miner</span><span class="mono">' + (cb ? cb.to : '?') + '</span></div>' +
+        '<div class="row"><span>Reward</span><span>' + fmt(cb ? cb.amount : 0) + ' RING</span></div>' +
+        '<div class="row"><span>Fees</span><span>' + fmt(b.fees) + ' RING</span></div>' +
+        '</div>' +
+        '<div class="section"><h3>Transactions (' + b.txs.length + ')</h3>' +
+        '<table><thead><tr><th>Tx</th><th>Outputs</th></tr></thead><tbody>' + txRows + '</tbody></table></div>';
+}
+
+async function renderTx(txid) {
+    const c = await getJSON('/chain');
+    const m = await getJSON('/mempool');
+    if (!c && !m) { document.getElementById('main').innerHTML = '<div class="card empty">node unreachable</div>'; return; }
+    let found = null, blockIdx = null, inMempool = false;
+    if (c && c.chain) for (const b of c.chain) for (const tx of b.txs) if (tx.id === txid) { found = tx; blockIdx = b.index; }
+    if (!found && m && m.mempool) for (const tx of m.mempool) if (tx.id === txid) { found = tx; inMempool = true; }
+    if (!found) { document.getElementById('main').innerHTML = '<div class="card empty">tx not found</div>'; return; }
+    let inputsRows = '', outputsRows = '';
+    if (found.type === 'coinbase') {
+        inputsRows = '<div class="row"><span>coinbase</span><span>—</span></div>';
+    } else {
+        for (const inp of found.inputs) {
+            const key = inp.tx + ':' + inp.index;
+            const proofShort = inp.proof ? inp.proof.slice(0, 16) + '…' : '—';
+            inputsRows += '<div class="row"><span class="mono">' + key + '</span><span class="mono" title="' + (inp.proof || '') + '">' + proofShort + '</span></div>';
+        }
+    }
+    for (const o of (found.outputs || [])) {
+        outputsRows += '<div class="row"><span class="mono">' + o.address + '</span><span>+' + fmt(o.amount) + '</span></div>';
+    }
+    const dataLabel = found.data ? 'present (visible to recipient only)' : '—';
+    document.getElementById('main').innerHTML =
+        '<div class="card">' +
+        '<div class="row"><span>Txid</span><span class="mono">' + found.id + '</span></div>' +
+        '<div class="row"><span>Type</span><span>' + found.type + '</span></div>' +
+        '<div class="row"><span>Status</span><span>' + (inMempool ? 'in mempool' : 'confirmed in block #' + blockIdx) + '</span></div>' +
+        '<div class="row"><span>Data</span><span>' + dataLabel + '</span></div>' +
+        '</div>' +
+        '<div class="two">' +
+        '<div class="section"><h3>Inputs</h3><div class="card">' + (inputsRows || '<div class="empty">none</div>') + '</div></div>' +
+        '<div class="section"><h3>Outputs</h3><div class="card">' + (outputsRows || '<div class="empty">none</div>') + '</div></div>' +
+        '</div>';
+}
+
+async function renderAddress(addr) {
+    const bal = await getJSON('/balance?address=' + encodeURIComponent(addr));
+    const utxo = await getJSON('/utxo?address=' + encodeURIComponent(addr));
+    const c = await getJSON('/chain');
+    if (!bal || bal.balance === undefined) { document.getElementById('main').innerHTML = '<div class="card empty">address not found</div>'; return; }
+    let utxoRows = '';
+    if (utxo && utxo.utxo && utxo.utxo.length) {
+        for (const u of utxo.utxo) utxoRows += '<div class="row"><span class="mono">' + u.key + '</span><span>+' + fmt(u.amount) + '</span></div>';
+    } else utxoRows = '<div class="empty">no utxo</div>';
+    let txRows = '';
+    if (c && c.chain) {
+        const list = [];
+        for (const b of c.chain) for (const tx of b.txs) {
+            if (tx.type === 'coinbase' && tx.to === addr) list.push({ tx, block: b.index });
+            else if (tx.type === 'transfer') {
+                const involves = (tx.outputs || []).some(o => o.address === addr);
+                if (involves) list.push({ tx, block: b.index });
+            }
+        }
+        list.reverse();
+        for (const { tx, block } of list.slice(0, 20)) {
+            const out = (tx.outputs || []).find(o => o.address === addr);
+            const amt = out ? fmt(out.amount) : '?';
+            txRows += '<tr onclick="go(\'#/tx/' + tx.id + '\')"><td class="mono">' + short(tx.id) + '</td><td>+' + amt + '</td><td class="gray">#' + block + '</td></tr>';
+        }
+    }
+    document.getElementById('main').innerHTML =
+        '<div class="card">' +
+        '<div class="row"><span>Address</span><span class="mono">' + addr + '</span></div>' +
+        '<div class="row"><span>Balance</span><span>' + fmt(bal.balance) + ' RING</span></div>' +
+        '</div>' +
+        '<div class="section"><h3>UTXO (' + (utxo && utxo.utxo ? utxo.utxo.length : 0) + ')</h3><div class="card">' + utxoRows + '</div></div>' +
+        '<div class="section"><h3>Recent transactions</h3>' +
+        '<table><thead><tr><th>Txid</th><th>Amount</th><th>Block</th></tr></thead><tbody>' + (txRows || '<tr><td colspan="3" class="empty">no transactions</td></tr>') + '</tbody></table></div>';
+}
+
+route();
+setInterval(function() {
+    if ((location.hash || '#/') === '#/' || location.hash === '' || !location.hash) renderHome();
+}, 15000);
+</script>
+</body>
+</html>
