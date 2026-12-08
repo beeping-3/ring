@@ -76,7 +76,7 @@ hr { border: none; border-top: 1px solid #2c2c31; margin: 22px 0; }
         <input type="text" id="to" placeholder="recipient address (64 hex)">
         <input type="number" id="amount" placeholder="amount" min="0" step="any">
         <input type="text" id="dataField" placeholder="data (max 32, a-z A-Z 0-9)" maxlength="32">
-        <div class="hint" id="feeHint">Fee 0.00001/byte (min 0.0001). Signed with a Merkle tree of 512 one-time sha256 keys — each spend uses a fresh key, the secret never leaves the wallet.</div>
+        <div class="hint" id="feeHint">Fee 0.00001/byte (min 0.0001). Signed with a Merkle tree of 512 one-time sha256 keys.</div>
         <button id="sendBtn" onclick="send()">Send</button>
         <div id="sendStatus" class="status"></div>
     </div>
@@ -93,7 +93,7 @@ hr { border: none; border-top: 1px solid #2c2c31; margin: 22px 0; }
 </div>
 <script>
 let phrase = null, address = null, busy = false;
-let treeCache = null; // { phrase, roots, levels, address }
+let treeCache = null;
 let feePerByte = 0.00001, minFee = 0.0001, dataMax = 32;
 let sortAsc = false;
 
@@ -136,15 +136,15 @@ function bytesToHex(b) {
 async function sha256bytes(data) {
     return new Uint8Array(await crypto.subtle.digest('SHA-256', data));
 }
-function concatBytes(a, b) {
-    const out = new Uint8Array(a.length + b.length);
-    out.set(a, 0); out.set(b, a.length);
+function concatBytes(...arrays) {
+    let total = 0;
+    for (const a of arrays) total += a.length;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const a of arrays) { out.set(a, off); off += a.length; }
     return out;
 }
 
-// ---- Merkle tree of one-time WOTS keys (MSS), sha256 only ----
-// Address = sha256 of the tree root over 16 subtrees x 32 one-time keys = 512 spends.
-// Each tx is signed with the next unused one-time key + a merkle proof binding it to the address.
 const SUB_LEAVES = 32, TOP_SUBS = 16, SUB_DEPTH = 5, TOP_DEPTH = 4;
 const OTS_CHAINS = 64, OTS_LEN = 16, OTS_VAL = 16;
 const TOTAL_KEYS = SUB_LEAVES * TOP_SUBS;
@@ -214,9 +214,10 @@ async function wotsSignLeaf(idx, digest) {
         parts.push(otsChainVal(idx, j, digit));
     }
     const vals = await Promise.all(parts);
-    return bytesToHex(concatBytes(...vals));
+    const out = new Uint8Array(OTS_CHAINS * OTS_VAL);
+    vals.forEach((v, j) => out.set(v, j * OTS_VAL));
+    return bytesToHex(out);
 }
-// recompute the address root from a published (pub, mproof, pubIdx) to detect used one-time keys
 async function rootFromTxParts(pubHex, mproofHex, pubIdx) {
     let h = await sha256bytes(hexToBytes(pubHex));
     const mp = hexToBytes(mproofHex);
@@ -229,7 +230,7 @@ async function rootFromTxParts(pubHex, mproofHex, pubIdx) {
         const p = mp.slice((SUB_DEPTH + i) * 32, (SUB_DEPTH + i) * 32 + 32);
         h = await sha256bytes(((t >> i) & 1) === 0 ? concatBytes(h, p) : concatBytes(p, h));
     }
-    return bytesToHex(h);
+    return bytesToHex(await sha256bytes(h));
 }
 async function scanUsedPubIdx() {
     const used = new Set();
@@ -329,7 +330,7 @@ async function renderHistory() {
     const chain = await getJSON('/chain');
     const mp = await getJSON('/mempool');
     if (!chain && !mp) return;
-    
+
     const rows = [];
     if (chain && Array.isArray(chain.chain)) {
         for (const b of chain.chain) {
@@ -349,7 +350,7 @@ async function renderHistory() {
             }
         }
     }
-    
+
     rows.sort((a, b) => sortAsc ? a.block - b.block : b.block - a.block);
     const seen = new Set();
     const lines = [];
@@ -392,17 +393,17 @@ async function send() {
     const to = document.getElementById('to').value.trim();
     const amount = Math.round(parseFloat(document.getElementById('amount').value) * 1e8) / 1e8;
     const data = document.getElementById('dataField').value.trim();
-    
+
     if (!to || to.length !== 64) { setStatus('sendStatus', 'Bad recipient', 'err'); return; }
     if (!Number.isFinite(amount) || amount <= 0) { setStatus('sendStatus', 'Bad amount', 'err'); return; }
     if (data && (data.length > dataMax || !/^[a-zA-Z0-9]+$/.test(data))) {
         setStatus('sendStatus', 'Data: max ' + dataMax + ' chars, a-z A-Z 0-9 only', 'err'); return;
     }
-    
+
     busy = true;
     document.getElementById('sendBtn').disabled = true;
     setStatus('sendStatus', 'Sending...', '');
-    
+
     try {
         const u = await getJSON('/utxo?address=' + encodeURIComponent(address));
         if (!u || !Array.isArray(u.utxo) || !u.utxo.length) { setStatus('sendStatus', 'No UTXO', 'err'); return; }
@@ -411,7 +412,7 @@ async function send() {
         const pubIdxUsed = await scanUsedPubIdx();
         let pubIdx = -1;
         for (let i = 0; i < TOTAL_KEYS; i++) { if (!pubIdxUsed.has(i)) { pubIdx = i; break; } }
-        if (pubIdx < 0) { setStatus('sendStatus', 'One-time keys exhausted for this address — create a new wallet and move funds', 'err'); return; }
+        if (pubIdx < 0) { setStatus('sendStatus', 'One-time keys exhausted for this address', 'err'); return; }
         const pub = bytesToHex(await leafPubBytes(pubIdx));
         const mproof = await merkleProof(pubIdx);
 
@@ -469,13 +470,13 @@ async function send() {
         const r = await postJSON('/tx', { tx });
         if (!r) { setStatus('sendStatus', 'Node unreachable', 'err'); return; }
         if (!r.ok) { setStatus('sendStatus', 'Rejected: ' + r.error, 'err'); return; }
-        
+
         setStatus('sendStatus', 'Sent, fee ' + (r.fee || fee) + ', size ' + (r.size || '?') + ' bytes', 'ok');
-        
+
         document.getElementById('amount').value = '';
         document.getElementById('dataField').value = '';
         refresh();
-        
+
     } finally {
         busy = false;
         document.getElementById('sendBtn').disabled = false;
