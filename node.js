@@ -19,10 +19,12 @@ const MEMORY_SIZE = 16 * 1024 * 1024;
 const JUMPS = 1000;
 const MAX_TX_SIZE = 200000;
 const DATA_MAX = 32;
-const FEE_PER_BYTE = 0.0001;
+const FEE_PER_BYTE = 0.00001;
 const MIN_FEE = 0.0001;
 const SYNC_INTERVAL = 15000;
 const FETCH_TIMEOUT = 30000;
+const MAX_FUTURE_TS = 60000;
+const MAX_TARGET = BigInt('0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff');
 
 let peers = [];
 let chain = [];
@@ -137,8 +139,7 @@ function txId(tx) {
 function targetFromHex(hex) { return BigInt('0x' + hex); }
 function hexFromTarget(t) { return t.toString(16).padStart(64, '0'); }
 function targetFromDifficulty(d) {
-    const max = BigInt('0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff');
-    return max / d;
+    return MAX_TARGET / d;
 }
 function rewardAt(index) {
     if (typeof index !== 'number' || !Number.isFinite(index) || index < 0) return 0;
@@ -172,10 +173,9 @@ function memoryHashFor(index, prev, ts, target, nonce) {
     return sha256hex(Buffer.from(idx + '|' + val));
 }
 
-function utxoFromChain(upToIndex) {
+function utxoFromChain() {
     const utxo = new Map();
-    const limit = upToIndex === undefined ? chain.length : upToIndex;
-    for (let bi = 0; bi < limit; bi++) {
+    for (let bi = 0; bi < chain.length; bi++) {
         for (const tx of chain[bi].txs) {
             if (tx.type === 'coinbase') {
                 utxo.set(tx.id + ':0', { address: tx.to, amount: tx.amount, spent: false });
@@ -203,6 +203,43 @@ function balanceOf(address) {
 function txSize(tx) { return JSON.stringify(tx).length; }
 function minFeeFor(tx) { return Math.max(MIN_FEE, Math.round(FEE_PER_BYTE * txSize(tx) * 1e8) / 1e8); }
 
+const OTS_CHAINS = 64;
+const OTS_LEN = 16;
+const OTS_VAL = 16;
+const SUB_LEAVES = 32;
+const TOP_SUBS = 16;
+const SUB_DEPTH = 5;
+const TOP_DEPTH = 4;
+const PROOF_HEX = (SUB_DEPTH + TOP_DEPTH) * 64;
+
+function verifyWots(pub, sig, digest) {
+    if (pub.length !== OTS_CHAINS * OTS_VAL || sig.length !== OTS_CHAINS * OTS_VAL) return false;
+    for (let j = 0; j < OTS_CHAINS; j++) {
+        const b = digest[j >> 1];
+        const digit = (j & 1) === 0 ? b >> 4 : b & 15;
+        let y = Buffer.from(sig.subarray(j * OTS_VAL, j * OTS_VAL + OTS_VAL));
+        for (let k = 0; k < OTS_LEN - digit; k++) y = sha256(y).subarray(0, OTS_VAL);
+        if (!y.equals(pub.subarray(j * OTS_VAL, j * OTS_VAL + OTS_VAL))) return false;
+    }
+    return true;
+}
+
+function merkleRootForPub(pubBuf, mproof, pubIdx) {
+    if (!Number.isInteger(pubIdx) || pubIdx < 0 || pubIdx >= SUB_LEAVES * TOP_SUBS) return null;
+    if (!Buffer.isBuffer(mproof) || mproof.length !== (SUB_DEPTH + TOP_DEPTH) * 32) return null;
+    let h = sha256(pubBuf);
+    for (let i = 0; i < SUB_DEPTH; i++) {
+        const p = mproof.subarray(i * 32, i * 32 + 32);
+        h = ((pubIdx >> i) & 1) === 0 ? sha256(Buffer.concat([h, p])) : sha256(Buffer.concat([p, h]));
+    }
+    const t = Math.floor(pubIdx / SUB_LEAVES);
+    for (let i = 0; i < TOP_DEPTH; i++) {
+        const p = mproof.subarray((SUB_DEPTH + i) * 32, (SUB_DEPTH + i) * 32 + 32);
+        h = ((t >> i) & 1) === 0 ? sha256(Buffer.concat([h, p])) : sha256(Buffer.concat([p, h]));
+    }
+    return h;
+}
+
 function verifyTxAgainst(utxo, tx, seen) {
     if (!tx || tx.type !== 'transfer') return 'bad tx type';
     if (!Array.isArray(tx.inputs) || !Array.isArray(tx.outputs)) return 'bad tx shape';
@@ -210,24 +247,22 @@ function verifyTxAgainst(utxo, tx, seen) {
     if (tx.data !== undefined && tx.data !== null && tx.data !== '') {
         if (typeof tx.data !== 'string' || tx.data.length > DATA_MAX || !/^[a-zA-Z0-9]+$/.test(tx.data)) return 'bad data';
     }
+    if (typeof tx.pub !== 'string' || !/^[0-9a-f]{2048}$/.test(tx.pub)) return 'bad pub';
+    if (typeof tx.sig !== 'string' || !/^[0-9a-f]{2048}$/.test(tx.sig)) return 'bad sig';
+    if (typeof tx.mproof !== 'string' || !/^[0-9a-f]{576}$/.test(tx.mproof)) return 'bad merkle proof';
+    if (!Number.isInteger(tx.pubIdx)) return 'bad pub index';
     let inSum = 0, outSum = 0;
+    let addr = null;
     for (const inp of tx.inputs) {
+        if (!inp || typeof inp.tx !== 'string' || !Number.isInteger(inp.index)) return 'bad input';
         const key = inp.tx + ':' + inp.index;
         if (!utxo.has(key)) return 'missing utxo ' + key;
         const u = utxo.get(key);
         if (u.spent) return 'utxo already spent ' + key;
         if (seen.has(key)) return 'double spend ' + key;
         seen.add(key);
-        
-        const proof = inp.proof;
-        if (typeof proof !== 'string' || proof.length < 16) return 'bad proof';
-        
-        let ok = false;
-        if (sha256hex(Buffer.from(proof)) === u.address) ok = true;
-        else if (sha256hex(Buffer.from(proof + '|' + key)) === u.address) ok = true;
-        
-        if (!ok) return 'proof mismatch ' + key;
-        
+        if (addr === null) addr = u.address;
+        else if (u.address !== addr) return 'mixed input addresses';
         inSum += u.amount;
         u.spent = true;
     }
@@ -237,9 +272,15 @@ function verifyTxAgainst(utxo, tx, seen) {
         outSum += out.amount;
     }
     if (outSum > inSum) return 'outputs exceed inputs';
-    
+
+    const pubBuf = Buffer.from(tx.pub, 'hex');
+    const root = merkleRootForPub(pubBuf, Buffer.from(tx.mproof, 'hex'), tx.pubIdx);
+    if (root === null || sha256hex(root) !== addr) return 'pub mismatch';
+    const digest = sha256(Buffer.from(canonTx(tx)));
+    if (!verifyWots(pubBuf, Buffer.from(tx.sig, 'hex'), digest)) return 'bad signature';
+
     if (txId(tx) !== tx.id) return 'bad tx id';
-    
+
     const fee = Math.round((inSum - outSum) * 1e8) / 1e8;
     const need = minFeeFor(tx);
     if (fee < need) return 'fee too low, need ' + need + ' for ' + txSize(tx) + ' bytes';
@@ -250,13 +291,17 @@ function verifyBlock(block, prev, utxo) {
     if (!block || typeof block.index !== 'number') return 'bad index';
     if (block.index !== prev.index + 1) return 'bad index';
     if (block.prev !== prev.hash) return 'bad prev';
+    if (typeof block.ts !== 'number' || !Number.isFinite(block.ts)) return 'bad ts';
+    if (block.ts <= prev.ts) return 'ts not increasing';
+    if (block.ts > Date.now() + MAX_FUTURE_TS) return 'ts in the future';
     if (!/^[0-9a-f]{64}$/.test(block.target)) return 'bad target';
     if (typeof block.fees !== 'number' || block.fees < 0) return 'bad fees';
     if (!Array.isArray(block.txs) || !block.txs.length) return 'no txs';
-    if (block.txs[0].type !== 'coinbase') return 'first not coinbase';
-    if (block.txs[0].amount !== Math.round((rewardAt(block.index) + block.fees) * 1e8) / 1e8) return 'bad coinbase amount';
-    if (block.txs[0].to.length !== 64) return 'bad coinbase address';
-    if (txId(block.txs[0]) !== block.txs[0].id) return 'bad coinbase id';
+    const cb = block.txs[0];
+    if (!cb || cb.type !== 'coinbase') return 'first not coinbase';
+    if (typeof cb.to !== 'string' || cb.to.length !== 64) return 'bad coinbase address';
+    if (typeof cb.amount !== 'number' || cb.amount !== Math.round((rewardAt(block.index) + block.fees) * 1e8) / 1e8) return 'bad coinbase amount';
+    if (txId(cb) !== cb.id) return 'bad coinbase id';
     const expectedMemory = memoryHashFor(block.index, block.prev, block.ts, block.target, block.nonce);
     if (expectedMemory !== block.memoryHash) return 'bad memoryHash';
     if (blockHash(block) !== block.hash) return 'bad hash';
@@ -317,12 +362,11 @@ function nextTarget() {
     if (!first || typeof first.ts !== 'number' || !Number.isFinite(first.ts) ||
         typeof last.ts !== 'number' || !Number.isFinite(last.ts)) return targetFromHex(last.target);
     const elapsed = last.ts - first.ts;
-    const expected = TARGET_BLOCK_TIME * DIFFICULTY_WINDOW;
+    const expected = (DIFFICULTY_WINDOW - 1) * TARGET_BLOCK_TIME * 1000;
     const lastTarget = targetFromHex(last.target);
     if (elapsed <= 0) return lastTarget;
     let nt = lastTarget * BigInt(Math.floor(elapsed)) / BigInt(expected);
-    const maxTarget = targetFromDifficulty(1n);
-    if (nt > maxTarget) nt = maxTarget;
+    if (nt > MAX_TARGET) nt = MAX_TARGET;
     if (nt < 1n) nt = 1n;
     return nt;
 }
@@ -403,6 +447,22 @@ function body(req) {
     });
 }
 
+function acceptBlock(incoming) {
+    const tip = chain[chain.length - 1];
+    if (incoming.index !== tip.index + 1) return { ok: false, error: 'stale or out of order' };
+    const utxo = utxoFromChain();
+    const e = verifyBlock(incoming, tip, utxo);
+    if (e) { log('block rejected', incoming.index, e); return { ok: false, error: e }; }
+    chain.push(incoming);
+    saveChain();
+    mempool = mempool.filter(t => !incoming.txs.some(bt => bt.id === t.id));
+    saveMempool();
+    for (const t of incoming.txs) if (t.data && !dataStore[t.id]) appendData(t.id, t.data);
+    log('block accepted', incoming.index, incoming.hash.slice(0, 12), 'txs', incoming.txs.length, 'fees', incoming.fees);
+    broadcastBlock(incoming);
+    return { ok: true };
+}
+
 const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://x');
     const p = u.pathname;
@@ -478,6 +538,13 @@ const server = http.createServer(async (req, res) => {
             if (!tx) return send(res, { ok: false, error: 'no tx' }, 400);
             if (mempool.find(t => t.id === tx.id)) return send(res, { ok: true, duplicate: true });
             const utxo = utxoFromChain();
+            for (const t of mempool) {
+                if (!t || !Array.isArray(t.inputs)) continue;
+                for (const inp of t.inputs) {
+                    const key = inp.tx + ':' + inp.index;
+                    if (utxo.has(key)) utxo.get(key).spent = true;
+                }
+            }
             const seen = new Set();
             const e = verifyTxAgainst(utxo, tx, seen);
             if (e) { log('tx rejected', tx.id ? tx.id.slice(0, 12) : '?', e); return send(res, { ok: false, error: e }, 400); }
@@ -488,7 +555,7 @@ const server = http.createServer(async (req, res) => {
             }
             for (const out of tx.outputs) outSum += out.amount;
             const fee = Math.round((inSum - outSum) * 1e8) / 1e8;
-            
+
             if (tx.data) appendData(tx.id, tx.data);
             mempool.push(tx);
             saveMempool();
@@ -517,41 +584,20 @@ const server = http.createServer(async (req, res) => {
             const { block } = await body(req);
             if (!block) return send(res, { ok: false, error: 'no block' }, 400);
             const tip = chain[chain.length - 1];
-
-            const incoming = block;
-
-            if (incoming.index === tip.index + 1) {
-                const utxo = utxoFromChain();
-                const e = verifyBlock(incoming, tip, utxo);
-                if (e) { log('block rejected', incoming.index, e); return send(res, { ok: false, error: e }, 400); }
-                chain.push(incoming);
-                saveChain();
-                mempool = mempool.filter(t => !incoming.txs.some(bt => bt.id === t.id));
-                saveMempool();
-                for (const t of incoming.txs) if (t.data && !dataStore[t.id]) appendData(t.id, t.data);
-                log('block accepted', incoming.index, incoming.hash.slice(0, 12), 'txs', incoming.txs.length, 'fees', incoming.fees);
-                broadcastBlock(incoming);
-                return send(res, { ok: true, accepted: true });
+            if (block.index === tip.index + 1) {
+                const r = acceptBlock(block);
+                return send(res, r, r.ok ? 200 : 400);
             }
-            if (incoming.index > tip.index + 1) {
-                log('block out of order', incoming.index, 'local tip', tip.index, 'syncing...');
+            if (block.index > tip.index + 1) {
+                log('block out of order', block.index, 'local tip', tip.index, 'syncing...');
                 await syncWithPeers();
                 const tip2 = chain[chain.length - 1];
-                if (incoming.index === tip2.index + 1) {
-                    const utxo = utxoFromChain();
-                    const e = verifyBlock(incoming, tip2, utxo);
-                    if (e) { log('block rejected after sync', incoming.index, e); return send(res, { ok: false, error: e }, 400); }
-                    chain.push(incoming);
-                    saveChain();
-                    mempool = mempool.filter(t => !incoming.txs.some(bt => bt.id === t.id));
-                    saveMempool();
-                    for (const t of incoming.txs) if (t.data && !dataStore[t.id]) appendData(t.id, t.data);
-                    log('block accepted after sync', incoming.index, incoming.hash.slice(0, 12));
-                    broadcastBlock(incoming);
-                    return send(res, { ok: true, accepted: true });
+                if (block.index === tip2.index + 1) {
+                    const r = acceptBlock(block);
+                    return send(res, r, r.ok ? 200 : 400);
                 }
             }
-            log('block stale', incoming.index, 'local tip', chain[chain.length - 1].index);
+            log('block stale', block.index, 'local tip', chain[chain.length - 1].index);
             return send(res, { ok: false, error: 'stale block' }, 400);
         }
         if (req.method === 'GET' && p === '/mempool') return send(res, { mempool });
