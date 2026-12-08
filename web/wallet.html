@@ -46,10 +46,18 @@ hr { border: none; border-top: 1px solid #2c2c31; margin: 22px 0; }
 .hint { font-size: 11px; color: #7a7a82; margin-top: 2px; }
 .sort-row { display: flex; gap: 8px; margin: 8px 0; }
 .sort-row button { flex: 0 0 auto; width: auto; padding: 6px 12px; }
+.warn { background: #2a1e1e; border: 1px solid #4a2a2a; border-radius: 8px; padding: 10px 12px; margin: 0 0 16px; font-size: 12px; line-height: 1.45; }
+.warn b { color: #c94a4a; }
+.warn .white { color: #e6e6ea; }
 </style>
 </head>
 <body>
 <h1>RING Wallet</h1>
+<div class="warn">
+    <b>Warning:</b> <span class="white">This wallet uses one-time signatures. Each transfer consumes one key and cannot be reused. When keys run out, you must create a new wallet and move funds.</span><br>
+    <span class="white">Keys left: <span id="keysLeft">0</span> / 256</span><br>
+    <span class="white">To keep your balance safe, export the .ring file and keep the secret phrase offline.</span>
+</div>
 <label>Node URL</label>
 <input type="text" id="nodeUrl" value="http://localhost:3001">
 <div class="layout">
@@ -76,7 +84,7 @@ hr { border: none; border-top: 1px solid #2c2c31; margin: 22px 0; }
         <input type="text" id="to" placeholder="recipient address (64 hex)">
         <input type="number" id="amount" placeholder="amount" min="0" step="any">
         <input type="text" id="dataField" placeholder="data (max 32, a-z A-Z 0-9)" maxlength="32">
-        <div class="hint" id="feeHint">Fee 0.00001/byte (min 0.0001). Signed with a Merkle tree of 512 one-time sha256 keys.</div>
+        <div class="hint" id="feeHint">Fee 0.00001/byte (min 0.0001). Data is visible only to the recipient.</div>
         <button id="sendBtn" onclick="send()">Send</button>
         <div id="sendStatus" class="status"></div>
     </div>
@@ -145,7 +153,7 @@ function concatBytes(...arrays) {
     return out;
 }
 
-const SUB_LEAVES = 32, TOP_SUBS = 16, SUB_DEPTH = 5, TOP_DEPTH = 4;
+const SUB_LEAVES = 16, TOP_SUBS = 16, SUB_DEPTH = 4, TOP_DEPTH = 4;
 const OTS_CHAINS = 64, OTS_LEN = 16, OTS_VAL = 16;
 const TOTAL_KEYS = SUB_LEAVES * TOP_SUBS;
 
@@ -246,6 +254,13 @@ async function scanUsedPubIdx() {
     return used;
 }
 
+async function updateKeysLeft() {
+    if (!address) { document.getElementById('keysLeft').textContent = '0'; return; }
+    const used = await scanUsedPubIdx();
+    const left = Math.max(0, TOTAL_KEYS - used.size);
+    document.getElementById('keysLeft').textContent = left;
+}
+
 function randomPhrase() {
     const bytes = crypto.getRandomValues(new Uint8Array(32));
     return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -320,6 +335,7 @@ async function refresh() {
             box.textContent = lines.join('\n');
         }
     }
+    await updateKeysLeft();
     await renderHistory();
 }
 
