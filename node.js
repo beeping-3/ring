@@ -219,14 +219,8 @@ function verifyTxAgainst(utxo, tx, seen) {
         if (typeof proof !== 'string' || proof.length < 16) return 'bad proof';
         
         let ok = false;
-        if (proof === u.address) {
-            ok = true;
-        } else if (sha256hex(Buffer.from(proof)) === u.address) {
-            ok = true;
-        } else {
-            const expected = sha256hex(Buffer.from(proof + '|' + key));
-            if (expected === u.address) ok = true;
-        }
+        if (sha256hex(Buffer.from(proof)) === u.address) ok = true;
+        else if (sha256hex(Buffer.from(proof + '|' + key)) === u.address) ok = true;
         
         if (!ok) return 'proof mismatch ' + key;
         
@@ -239,6 +233,9 @@ function verifyTxAgainst(utxo, tx, seen) {
         outSum += out.amount;
     }
     if (outSum > inSum) return 'outputs exceed inputs';
+    
+    if (txId(tx) !== tx.id) return 'bad tx id';
+    
     const fee = Math.round((inSum - outSum) * 1e8) / 1e8;
     const need = minFeeFor(tx);
     if (fee < need) return 'fee too low, need ' + need + ' for ' + txSize(tx) + ' bytes';
@@ -255,6 +252,7 @@ function verifyBlock(block, prev, utxo) {
     if (block.txs[0].type !== 'coinbase') return 'first not coinbase';
     if (block.txs[0].amount !== Math.round((rewardAt(block.index) + block.fees) * 1e8) / 1e8) return 'bad coinbase amount';
     if (block.txs[0].to.length !== 64) return 'bad coinbase address';
+    if (txId(block.txs[0]) !== block.txs[0].id) return 'bad coinbase id';
     const expectedMemory = memoryHashFor(block.index, block.prev, block.ts, block.target, block.nonce);
     if (expectedMemory !== block.memoryHash) return 'bad memoryHash';
     if (blockHash(block) !== block.hash) return 'bad hash';
@@ -487,21 +485,12 @@ const server = http.createServer(async (req, res) => {
             for (const out of tx.outputs) outSum += out.amount;
             const fee = Math.round((inSum - outSum) * 1e8) / 1e8;
             
-            const storedTx = JSON.parse(JSON.stringify(tx));
-            for (const inp of storedTx.inputs) {
-                if (inp.proof && inp.proof.length !== 64) {
-                    const key = inp.tx + ':' + inp.index;
-                    inp.proof = sha256hex(Buffer.from(inp.proof + '|' + key));
-                }
-            }
-            storedTx.id = txId(storedTx);
-            
-            if (storedTx.data) appendData(storedTx.id, storedTx.data);
-            mempool.push(storedTx);
+            if (tx.data) appendData(tx.id, tx.data);
+            mempool.push(tx);
             saveMempool();
-            log('tx accepted', storedTx.id.slice(0, 12), 'fee', fee, 'size', txSize(storedTx));
-            broadcastTx(storedTx);
-            return send(res, { ok: true, accepted: true, fee, minFee: minFeeFor(storedTx), size: txSize(storedTx), id: storedTx.id });
+            log('tx accepted', tx.id.slice(0, 12), 'fee', fee, 'size', txSize(tx));
+            broadcastTx(tx);
+            return send(res, { ok: true, accepted: true, fee, minFee: minFeeFor(tx), size: txSize(tx), id: tx.id });
         }
         if (req.method === 'POST' && p === '/data') {
             const { txId: id, address } = await body(req);
