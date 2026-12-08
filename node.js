@@ -206,9 +206,9 @@ function minFeeFor(tx) { return Math.max(MIN_FEE, Math.round(FEE_PER_BYTE * txSi
 const OTS_CHAINS = 64;
 const OTS_LEN = 16;
 const OTS_VAL = 16;
-const SUB_LEAVES = 32;
+const SUB_LEAVES = 16;
 const TOP_SUBS = 16;
-const SUB_DEPTH = 5;
+const SUB_DEPTH = 4;
 const TOP_DEPTH = 4;
 const PROOF_HEX = (SUB_DEPTH + TOP_DEPTH) * 64;
 
@@ -249,7 +249,7 @@ function verifyTxAgainst(utxo, tx, seen) {
     }
     if (typeof tx.pub !== 'string' || !/^[0-9a-f]{2048}$/.test(tx.pub)) return 'bad pub';
     if (typeof tx.sig !== 'string' || !/^[0-9a-f]{2048}$/.test(tx.sig)) return 'bad sig';
-    if (typeof tx.mproof !== 'string' || !/^[0-9a-f]{576}$/.test(tx.mproof)) return 'bad merkle proof';
+    if (typeof tx.mproof !== 'string' || !/^[0-9a-f]{512}$/.test(tx.mproof)) return 'bad merkle proof';
     if (!Number.isInteger(tx.pubIdx)) return 'bad pub index';
     let inSum = 0, outSum = 0;
     let addr = null;
