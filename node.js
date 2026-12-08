@@ -124,11 +124,15 @@ function blockHash(b) {
         b.memoryHash + '|' + JSON.stringify(b.txs) + '|' + b.fees
     ));
 }
+function canonTx(tx) {
+    const inputs = (tx.inputs || []).map(i => (i.tx || '') + ':' + i.index).join(',');
+    const outputs = (tx.outputs || []).map(o => o.address + ':' + o.amount).join(',');
+    return tx.type + '|' + (tx.from || '') + '|' + (tx.to || '') + '|' +
+        (typeof tx.amount === 'number' ? tx.amount : '') + '|' + (tx.nonce || '') + '|' +
+        inputs + '|' + outputs + '|' + (tx.data || '');
+}
 function txId(tx) {
-    return sha256hex(Buffer.from(
-        tx.type + '|' + (tx.from || '') + '|' + tx.to + '|' + tx.amount + '|' + (tx.nonce || '') + '|' +
-        JSON.stringify(tx.inputs || []) + '|' + JSON.stringify(tx.outputs || []) + '|' + (tx.data || '')
-    ));
+    return sha256hex(Buffer.from(canonTx(tx)));
 }
 function targetFromHex(hex) { return BigInt('0x' + hex); }
 function hexFromTarget(t) { return t.toString(16).padStart(64, '0'); }
@@ -499,7 +503,12 @@ const server = http.createServer(async (req, res) => {
             for (const b of chain) for (const tx of b.txs) if (tx.id === id) target = tx;
             if (!target) for (const tx of mempool) if (tx.id === id) target = tx;
             if (!target) return send(res, { ok: false, error: 'not found' }, 404);
-            if (target.to !== address) return send(res, { ok: false, error: 'forbidden' }, 403);
+            if (target.type === 'coinbase') {
+                if (target.to !== address) return send(res, { ok: false, error: 'forbidden' }, 403);
+            } else {
+                const owns = (target.outputs || []).some(o => o.address === address);
+                if (!owns) return send(res, { ok: false, error: 'forbidden' }, 403);
+            }
             const d = dataStore[id];
             if (!d) return send(res, { ok: false, error: 'no data' }, 404);
             return send(res, { ok: true, data: d });
@@ -508,10 +517,7 @@ const server = http.createServer(async (req, res) => {
             const { block } = await body(req);
             if (!block) return send(res, { ok: false, error: 'no block' }, 400);
             const tip = chain[chain.length - 1];
-            
-            for (const t of block.txs) {
-                if (t.data && !dataStore[t.id]) appendData(t.id, t.data);
-            }
+
             const incoming = block;
 
             if (incoming.index === tip.index + 1) {
@@ -522,6 +528,7 @@ const server = http.createServer(async (req, res) => {
                 saveChain();
                 mempool = mempool.filter(t => !incoming.txs.some(bt => bt.id === t.id));
                 saveMempool();
+                for (const t of incoming.txs) if (t.data && !dataStore[t.id]) appendData(t.id, t.data);
                 log('block accepted', incoming.index, incoming.hash.slice(0, 12), 'txs', incoming.txs.length, 'fees', incoming.fees);
                 broadcastBlock(incoming);
                 return send(res, { ok: true, accepted: true });
@@ -538,6 +545,7 @@ const server = http.createServer(async (req, res) => {
                     saveChain();
                     mempool = mempool.filter(t => !incoming.txs.some(bt => bt.id === t.id));
                     saveMempool();
+                    for (const t of incoming.txs) if (t.data && !dataStore[t.id]) appendData(t.id, t.data);
                     log('block accepted after sync', incoming.index, incoming.hash.slice(0, 12));
                     broadcastBlock(incoming);
                     return send(res, { ok: true, accepted: true });
