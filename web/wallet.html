@@ -101,7 +101,7 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
             <input type="text" id="to" placeholder="recipient address (64 hex)" style="width: 100%;">
             <div style="display: flex; gap: 6px; margin-top: 4px;">
                 <input type="number" id="amount" placeholder="amount" min="0" step="any" style="width: 140px;">
-                <input type="text" id="dataField" placeholder="data (max 32)" maxlength="32" style="width: 274px;">
+                <input type="text" id="dataField" placeholder="data (max 128)" style="width: 274px;">
             </div>
             <button id="sendBtn" onclick="send()" style="width: 120px; height: 26px; margin-top: 6px;">Send</button>
             <div id="sendStatus" class="status"></div>
@@ -127,7 +127,7 @@ button:disabled { cursor: not-allowed; opacity: 0.55; }
 <script>
 let phrase = null, address = null, busy = false;
 let treeCache = null;
-let feePerByte = 0.00001, minFee = 0.0001, dataMax = 32;
+let feePerByte = 0.00001, minFee = 0.0001, dataMax = 128;
 let sortAsc = false;
 
 function setStatus(id, msg, kind) {
@@ -346,7 +346,7 @@ async function refresh() {
         if (typeof s.feePerByte === 'number') feePerByte = s.feePerByte;
         if (typeof s.minFee === 'number') minFee = s.minFee;
         if (typeof s.dataMax === 'number') dataMax = s.dataMax;
-        document.getElementById('dataField').maxLength = dataMax;
+        document.getElementById('dataField').placeholder = 'data (max ' + dataMax + ')';
     }
     const b = await getJSON('/balance?address=' + encodeURIComponent(address));
     if (b) document.getElementById('bal').value = b.balance;
@@ -429,17 +429,25 @@ async function buildTxId(tx) {
     return await sha256hex(canonTx(tx));
 }
 
+function validData(data) {
+    if (data === undefined || data === null || data === '') return true;
+    if (typeof data !== 'string') return false;
+    if ([...data].length > dataMax) return false;
+    if (/[\x00-\x1F\x7F]/.test(data)) return false;
+    return true;
+}
+
 async function send() {
     if (busy) return;
     if (!phrase || !address) { setStatus('sendStatus', 'No wallet', 'err'); return; }
     const to = document.getElementById('to').value.trim();
     const amount = Math.round(parseFloat(document.getElementById('amount').value) * 1e8) / 1e8;
-    const data = document.getElementById('dataField').value.trim();
+    const data = document.getElementById('dataField').value;
 
     if (!to || to.length !== 64) { setStatus('sendStatus', 'Bad recipient', 'err'); return; }
     if (!Number.isFinite(amount) || amount <= 0) { setStatus('sendStatus', 'Bad amount', 'err'); return; }
-    if (data && (data.length > dataMax || !/^[a-zA-Z0-9]+$/.test(data))) {
-        setStatus('sendStatus', 'Data: max ' + dataMax + ' chars, a-z A-Z 0-9 only', 'err'); return;
+    if (!validData(data)) {
+        setStatus('sendStatus', 'Data: max ' + dataMax + ' chars, no control chars', 'err'); return;
     }
 
     busy = true;
