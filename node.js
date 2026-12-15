@@ -18,7 +18,7 @@ const DIFFICULTY_WINDOW = 10;
 const MEMORY_SIZE = 16 * 1024 * 1024;
 const JUMPS = 1000;
 const MAX_TX_SIZE = 200000;
-const DATA_MAX = 32;
+const DATA_MAX = 128;
 const FEE_PER_BYTE = 0.00001;
 const MIN_FEE = 0.0001;
 const SYNC_INTERVAL = 15000;
@@ -240,13 +240,19 @@ function merkleRootForPub(pubBuf, mproof, pubIdx) {
     return h;
 }
 
+function validData(data) {
+    if (data === undefined || data === null || data === '') return true;
+    if (typeof data !== 'string') return false;
+    if ([...data].length > DATA_MAX) return false;
+    if (/[\x00-\x1F\x7F]/.test(data)) return false;
+    return true;
+}
+
 function verifyTxAgainst(utxo, tx, seen) {
     if (!tx || tx.type !== 'transfer') return 'bad tx type';
     if (!Array.isArray(tx.inputs) || !Array.isArray(tx.outputs)) return 'bad tx shape';
     if (!tx.inputs.length || !tx.outputs.length) return 'empty inputs/outputs';
-    if (tx.data !== undefined && tx.data !== null && tx.data !== '') {
-        if (typeof tx.data !== 'string' || tx.data.length > DATA_MAX || !/^[a-zA-Z0-9]+$/.test(tx.data)) return 'bad data';
-    }
+    if (!validData(tx.data)) return 'bad data';
     if (typeof tx.pub !== 'string' || !/^[0-9a-f]{2048}$/.test(tx.pub)) return 'bad pub';
     if (typeof tx.sig !== 'string' || !/^[0-9a-f]{2048}$/.test(tx.sig)) return 'bad sig';
     if (typeof tx.mproof !== 'string' || !/^[0-9a-f]{512}$/.test(tx.mproof)) return 'bad merkle proof';
