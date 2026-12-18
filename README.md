@@ -79,7 +79,7 @@ Always export your `.ring` file and keep the secret phrase offline.
 
 - CPU only.
 - Memory-hard PoW.
-- Run `RingMiner.exe`, set node URL and your wallet address, start.
+- Run `RingMiner.exe`, set node URL, threads and your wallet address, start.
 - No pool required — you mine directly to your address.
 - Hashrate and rewards depend on your CPU and network difficulty.
 
