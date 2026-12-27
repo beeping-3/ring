@@ -9,8 +9,8 @@ const MINE_RATE = 3000;
 const MINING_REWARD = 50;
 const INITIAL_BALANCE = 500;
 
-const CHAIN_FILE = 'chain.json';
-const TXPOOL_FILE = 'txpool.json';
+const CHAIN_FILE = 'chain.jsonl';
+const TXPOOL_FILE = 'txpool.jsonl';
 
 const args = process.argv.slice(2);
 function getArg(name, def) {
@@ -136,23 +136,33 @@ function calculateBalance(chain, address) {
 function loadChain() {
   if (fs.existsSync(CHAIN_FILE)) {
     try {
-      const c = JSON.parse(fs.readFileSync(CHAIN_FILE, 'utf8'));
+      const lines = fs.readFileSync(CHAIN_FILE, 'utf8').split('\n').filter(Boolean);
+      const c = lines.map(l => JSON.parse(l));
       if (isValidChain(c)) return c;
     } catch (e) {}
   }
   const g = [genesisBlock()];
-  fs.writeFileSync(CHAIN_FILE, JSON.stringify(g, null, 2));
+  fs.writeFileSync(CHAIN_FILE, JSON.stringify(g[0]) + '\n');
   return g;
 }
-function saveChain(c) { fs.writeFileSync(CHAIN_FILE, JSON.stringify(c, null, 2)); }
+function saveChain(c) {
+  const lines = c.map(b => JSON.stringify(b)).join('\n') + '\n';
+  fs.writeFileSync(CHAIN_FILE, lines);
+}
 
 function loadTxPool() {
   if (fs.existsSync(TXPOOL_FILE)) {
-    try { return JSON.parse(fs.readFileSync(TXPOOL_FILE, 'utf8')); } catch (e) { return []; }
+    try {
+      const lines = fs.readFileSync(TXPOOL_FILE, 'utf8').split('\n').filter(Boolean);
+      return lines.map(l => JSON.parse(l));
+    } catch (e) { return []; }
   }
   return [];
 }
-function saveTxPool(p) { fs.writeFileSync(TXPOOL_FILE, JSON.stringify(p, null, 2)); }
+function saveTxPool(p) {
+  const lines = p.map(tx => JSON.stringify(tx)).join('\n');
+  fs.writeFileSync(TXPOOL_FILE, lines + (lines ? '\n' : ''));
+}
 
 let chain = loadChain();
 let txPool = loadTxPool();
