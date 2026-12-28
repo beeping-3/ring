@@ -270,7 +270,7 @@ function createJob(miner) {
   });
   const nextDiff = retargetDifficulty([...chain, { difficulty: last.difficulty }]);
   const job = {
-    id: uuid(),
+    jobId: uuid(),
     prevHash: last.hash,
     difficulty: nextDiff,
     timestamp: now(),
@@ -279,7 +279,7 @@ function createJob(miner) {
     memorySize: MEMORY_SIZE,
     memoryIterations: MEMORY_ITERATIONS
   };
-  jobs.set(job.id, job);
+  jobs.set(job.jobId, job);
   if (jobs.size > 256) {
     const first = jobs.keys().next().value;
     jobs.delete(first);
