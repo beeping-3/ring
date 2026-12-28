@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>RingCoin Web Miner</title>
+<style>
+  body { font-family: monospace; background: #111; color: #eee; padding: 20px; }
+  h1 { color: #f0b90b; }
+  input, button { font-family: monospace; padding: 6px; margin: 4px 0; background: #222; color: #eee; border: 1px solid #444; }
+  button { cursor: pointer; background: #f0b90b; color: #111; }
+  pre { background: #1a1a1a; padding: 10px; border: 1px solid #333; overflow-x: auto; }
+  .row { margin-bottom: 10px; }
+</style>
+</head>
+<body>
+<h1>RingCoin Web Miner</h1>
+<div class="row">Node: <input id="host" value="http://51.75.147.230:30037" size="40"></div>
+<div class="row">Address: <input id="address" size="44"></div>
+<div class="row">
+  <button onclick="start()">Start</button>
+  <button onclick="stop()">Stop</button>
+</div>
+<pre id="out">Ready.</pre>
+
+<script>
+const MEMORY_SIZE = 1 << 16;
+const MEMORY_ITERATIONS = 16;
+let running = false;
+let hashes = 0;
+let blocks = 0;
+let startTime = 0;
+
+function host() { return document.getElementById('host').value; }
+function out(s) { document.getElementById('out').textContent = s; }
+
+async function sha256Hex(s) {
+  const h = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(h)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+async function powHash(header, nonce) {
+  const seedHex = await sha256Hex(header + nonce);
+  const seed = hexToBytes(seedHex);
+  const mem = new Uint8Array(MEMORY_SIZE);
+  for (let i = 0; i < MEMORY_SIZE; i += 32) {
+    const idx = new Uint8Array([i & 0xff, (i >> 8) & 0xff, (i >> 16) & 0xff, (i >> 24) & 0xff]);
+    const buf = new Uint8Array(36);
+    buf.set(seed, 0);
+    buf.set(idx, 32);
+    const h = await crypto.subtle.digest('SHA-256', buf);
+    mem.set(new Uint8Array(h), i);
+  }
+  let cur = seed;
+  for (let k = 0; k < MEMORY_ITERATIONS; k++) {
+    const idx = ((cur[0] << 24) | (cur[1] << 16) | (cur[2] << 8) | cur[3]) >>> 0;
+    const off = idx % (MEMORY_SIZE - 32);
+    const buf = new Uint8Array(64);
+    buf.set(cur, 0);
+    buf.set(mem.slice(off, off + 32), 32);
+    const h = await crypto.subtle.digest('SHA-256', buf);
+    cur = new Uint8Array(h);
+  }
+  return Array.from(cur).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function blockHeader(t, lh, data, diff) {
+  return t + lh + JSON.stringify(data) + diff;
+}
+
+let currentJob = null;
+
+async function fetchJob(address) {
+  const r = await fetch(host() + '/get-work?miner=' + encodeURIComponent(address));
+  const j = await r.json();
+  if (j.jobId) currentJob = j;
+}
+
+async function start() {
+  const address = document.getElementById('address').value.trim();
+  if (!address) { out('no address'); return; }
+  running = true;
+  hashes = 0;
+  blocks = 0;
+  startTime = Date.now();
+  out('mining...');
+  await fetchJob(address);
+  loop(address);
+}
+
+function stop() { running = false; out('stopped'); }
+
+async function loop(address) {
+  while (running) {
+    if (!currentJob) {
+      await fetchJob(address);
+      if (!currentJob) { await new Promise(r => setTimeout(r, 1000)); continue; }
+    }
+    const job = currentJob;
+    const diff = job.difficulty;
+    const header = blockHeader(job.timestamp, job.prevHash, job.data, diff);
+    let found = false;
+    let nonce = 0;
+    while (!found && running && currentJob && currentJob.jobId === job.jobId) {
+      nonce++;
+      const h = await powHash(header, nonce);
+      hashes++;
+      if (h.substr(0, diff) === '0'.repeat(diff)) {
+        found = true;
+        const body = {
+          jobId: job.jobId,
+          timestamp: job.timestamp,
+          lastHash: job.prevHash,
+          hash: h,
+          data: job.data,
+          nonce,
+          difficulty: diff
+        };
+        const r = await fetch(host() + '/submit-block', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const j = await r.json();
+        if (j.ok) {
+          blocks++;
+          out('block accepted ' + h.substr(0, 16) + '... blocks: ' + blocks + ' hashes: ' + hashes + ' rate: ' + ((hashes / ((Date.now() - startTime) / 1000)).toFixed(2)) + ' H/s');
+          await fetchJob(address);
+        } else {
+          out('rejected: ' + JSON.stringify(j));
+          await fetchJob(address);
+        }
+      }
+      if (hashes % 50 === 0) {
+        const rate = (hashes / ((Date.now() - startTime) / 1000)).toFixed(2);
+        out('mining... hashes: ' + hashes + ' rate: ' + rate + ' H/s');
+      }
+    }
+  }
+}
+</script>
+</body>
+</html>
