@@ -13,8 +13,8 @@ const POOL_PORT = Number(getArg('--port', 3333));
 const POOL_ADDRESS = getArg('--address', '');
 const SHARE_DIFFICULTY = Number(getArg('--share-diff', 4));
 const STATS_PORT = Number(getArg('--stats-port', 8080));
-const MEMORY_SIZE = 1 << 20;
-const MEMORY_ITERATIONS = 64;
+const MEMORY_SIZE = 1 << 16;
+const MEMORY_ITERATIONS = 16;
 
 if (!POOL_ADDRESS) {
   console.log('usage: pool.js --host http://node:3001 --port 3333 --address RC... [--share-diff 4] [--stats-port 8080]');
