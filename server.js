@@ -316,7 +316,7 @@ const apiServer = http.createServer((req, res) => {
   res.end(JSON.stringify({ error: 'not found' }));
 });
 
-apiServer.listen(apiPort, '127.0.0.1', () => {
+apiServer.listen(apiPort, '0.0.0.0', () => {
   console.log(`[BOOT] REST API on http://127.0.0.1:${apiPort}`);
   console.log(`[BOOT] RINGC server ready. Blocks: ${chain.length}`);
 });
