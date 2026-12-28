@@ -222,7 +222,7 @@ function connectToPeer(url) {
 
 loadChain();
 
-const wss = new WebSocket.Server({ port: p2pPort });
+const wss = new WebSocket.Server({ port: p2pPort, host: '0.0.0.0' });
 console.log(`[BOOT] P2P WebSocket server on port ${p2pPort}`);
 
 wss.on('connection', (ws) => {
@@ -257,34 +257,42 @@ for (const peer of peers) {
   connectToPeer(peer);
 }
 
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    'Access-Control-Allow-Origin': '*',
+    'Connection': 'close'
+  });
+  res.end(body);
+}
+
 const apiServer = http.createServer((req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') {
-    res.writeHead(200);
+    res.writeHead(200, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+      'Content-Length': 0
+    });
     res.end();
     return;
   }
   const url = req.url.split('?')[0];
   if (req.method === 'GET' && url === '/api/network') {
-    const coins = getAllCoins();
-    const body = JSON.stringify({ coins, blockCount: chain.length });
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(body);
+    sendJson(res, 200, { coins: getAllCoins(), blockCount: chain.length });
     return;
   }
   if (req.method === 'GET' && url.startsWith('/api/coin/')) {
     const coinId = decodeURIComponent(url.slice('/api/coin/'.length));
     const history = getCoinHistory(coinId);
     if (history.length === 0) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'coin not found' }));
+      sendJson(res, 404, { error: 'coin not found' });
       return;
     }
     const metrics = computeCoinMetrics(coinId);
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ coinId, metrics, history }));
+    sendJson(res, 200, { coinId, metrics, history });
     return;
   }
   if (req.method === 'POST' && url === '/api/tx') {
@@ -295,29 +303,25 @@ const apiServer = http.createServer((req, res) => {
         const record = JSON.parse(body);
         const v = validateRecord(record);
         if (!v.ok) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: v.error }));
+          sendJson(res, 400, { ok: false, error: v.error });
           return;
         }
         record.hash = hashRecord(record);
         appendToChain(record);
         broadcastToPeers(record);
         console.log(`[BLOCK] Accepted block ${record.index} (${record.type} ${record.coinId})`);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, index: record.index, hash: record.hash }));
+        sendJson(res, 200, { ok: true, index: record.index, hash: record.hash });
       } catch (e) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: e.message }));
+        sendJson(res, 400, { ok: false, error: e.message });
       }
     });
     return;
   }
-  res.writeHead(404, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ error: 'not found' }));
+  sendJson(res, 404, { error: 'not found' });
 });
 
 apiServer.listen(apiPort, '0.0.0.0', () => {
-  console.log(`[BOOT] REST API on http://127.0.0.1:${apiPort}`);
+  console.log(`[BOOT] REST API on http://0.0.0.0:${apiPort}`);
   console.log(`[BOOT] RINGC server ready. Blocks: ${chain.length}`);
 });
 
