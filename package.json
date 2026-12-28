@@ -1,0 +1,17 @@
+{
+  "name": "ringc-server",
+  "version": "1.0.0",
+  "description": "RINGC P2P digital coin network server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "start:peer": "node server.js --port 3002 --api-port 3003 --peer ws://127.0.0.1:3001"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  },
+  "private": true
+}
