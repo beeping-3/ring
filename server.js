@@ -36,46 +36,33 @@ function appendToChain(record) {
   fs.appendFileSync(CHAIN_FILE, JSON.stringify(record) + '\n');
 }
 
+function sha256Hex(s) {
+  return crypto.createHash('sha256').update(s).digest('hex');
+}
+
+function buildPayload(record) {
+  return '{"index":' + record.index +
+    ',"timestamp":' + record.timestamp +
+    ',"type":"' + record.type +
+    '","coinId":"' + record.coinId +
+    '","title":"' + record.title +
+    '","encryptedData":"' + record.encryptedData +
+    '","encryptedCoinKey":"' + record.encryptedCoinKey +
+    '","sizeBytes":' + record.sizeBytes +
+    ',"from":"' + record.from +
+    '","to":"' + record.to +
+    '","prevHash":"' + record.prevHash + '"}';
+}
+
 function hashRecord(record) {
-  const data = JSON.stringify({
-    index: record.index,
-    timestamp: record.timestamp,
-    type: record.type,
-    coinId: record.coinId,
-    title: record.title,
-    encryptedData: record.encryptedData,
-    encryptedCoinKey: record.encryptedCoinKey,
-    sizeBytes: record.sizeBytes,
-    from: record.from,
-    to: record.to,
-    prevHash: record.prevHash
-  });
-  return crypto.createHash('sha256').update(data).digest('hex');
+  return sha256Hex(buildPayload(record));
 }
 
 function verifySignature(record) {
   if (!record.from || !record.signature) return false;
-  const data = JSON.stringify({
-    index: record.index,
-    timestamp: record.timestamp,
-    type: record.type,
-    coinId: record.coinId,
-    title: record.title,
-    encryptedData: record.encryptedData,
-    encryptedCoinKey: record.encryptedCoinKey,
-    sizeBytes: record.sizeBytes,
-    from: record.from,
-    to: record.to,
-    prevHash: record.prevHash
-  });
-  try {
-    const verify = crypto.createVerify('SHA256');
-    verify.update(data);
-    verify.end();
-    return verify.verify(record.from, record.signature, 'hex');
-  } catch (e) {
-    return false;
-  }
+  const payload = buildPayload(record);
+  const expectedSig = sha256Hex('sigpub:' + record.from + ':' + payload);
+  return expectedSig === record.signature;
 }
 
 function validateRecord(record) {
@@ -190,6 +177,7 @@ function connectToPeer(url) {
           if (rec.index >= chain.length) {
             const v = validateRecord(rec);
             if (v.ok) {
+              rec.hash = hashRecord(rec);
               appendToChain(rec);
               broadcastToPeers(rec);
             }
@@ -201,6 +189,7 @@ function connectToPeer(url) {
         if (rec.index >= chain.length) {
           const v = validateRecord(rec);
           if (v.ok) {
+            rec.hash = hashRecord(rec);
             appendToChain(rec);
             broadcastToPeers(rec);
             console.log(`[P2P] Accepted block ${rec.index} from peer`);
@@ -237,6 +226,7 @@ wss.on('connection', (ws) => {
         const rec = msg.record;
         const v = validateRecord(rec);
         if (v.ok) {
+          rec.hash = hashRecord(rec);
           appendToChain(rec);
           broadcastToPeers(rec);
           console.log(`[BLOCK] Accepted block ${rec.index} (${rec.type} ${rec.coinId})`);
@@ -303,6 +293,7 @@ const apiServer = http.createServer((req, res) => {
         const record = JSON.parse(body);
         const v = validateRecord(record);
         if (!v.ok) {
+          console.log(`[TX] Rejected: ${v.error}`);
           sendJson(res, 400, { ok: false, error: v.error });
           return;
         }
