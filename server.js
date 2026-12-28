@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 
 const PROTOCOL_VERSION = '1.0';
-const DIFFICULTY = 3;
+const DIFFICULTY = 2;
 const MIN_DIFFICULTY = 1;
 const RETARGET_INTERVAL = 10;
 const TARGET_BLOCK_TIME = 3000;
@@ -14,8 +14,8 @@ const INITIAL_BALANCE = 0;
 const MIN_FEE = 10000;
 const TX_EXPIRY = 600000;
 const MAX_TX_PER_BLOCK = 100;
-const MEMORY_SIZE = 1 << 20;
-const MEMORY_ITERATIONS = 64;
+const MEMORY_SIZE = 1 << 16;
+const MEMORY_ITERATIONS = 16;
 
 const CHAIN_FILE = 'chain.jsonl';
 const TXPOOL_FILE = 'txpool.jsonl';
