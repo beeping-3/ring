@@ -271,7 +271,8 @@ const apiServer = http.createServer((req, res) => {
   }
   const url = req.url.split('?')[0];
   if (req.method === 'GET' && url === '/api/network') {
-    sendJson(res, 200, { coins: getAllCoins(), blockCount: chain.length });
+    const lastHash = chain.length > 0 ? chain[chain.length - 1].hash : '0'.repeat(64);
+    sendJson(res, 200, { coins: getAllCoins(), blockCount: chain.length, lastHash });
     return;
   }
   if (req.method === 'GET' && url.startsWith('/api/coin/')) {
