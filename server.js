@@ -18,9 +18,7 @@ for (let i = 0; i < args.length; i++) {
 const CHAIN_FILE = 'chain.jsonl';
 const MINT_INTERVAL_MS = 30000;
 const MAX_DATA_BYTES = 126 * 1024;
-const BASE_MINT_REWARD = 50;
 const TRANSFER_FEE = 1;
-const MAX_MINTS_PER_ADDRESS = 1000000;
 
 let chain = [];
 let wsClients = new Set();
@@ -100,8 +98,6 @@ function validateRecord(record) {
     const now = Date.now();
     if (now - lastMintTime < MINT_INTERVAL_MS)
       return { ok: false, error: 'mint cooldown, next mint in ' + Math.ceil((MINT_INTERVAL_MS - (now - lastMintTime)) / 1000) + 's' };
-    const mintedBy = chain.filter(r => r.type === 'MINT' && r.from === record.from).length;
-    if (mintedBy >= MAX_MINTS_PER_ADDRESS) return { ok: false, error: 'mint limit for address' };
   }
   if (record.type === 'TRANSFER') {
     const coinRecords = chain.filter(r => r.coinId === record.coinId);
@@ -144,7 +140,7 @@ function computeCoinMetrics(coinId) {
     trust -= Math.min(0.2, (inactiveDays - 30) * 0.001);
   }
   trust = Math.max(0, Math.min(1.0 + records.length * 0.05, trust));
-  const price = Math.round((BASE_MINT_REWARD * trust + weightBytes / 1024) * 100) / 100;
+  const price = Math.round((trust * 100 + weightBytes / 1024) * 100) / 100;
   return {
     coinId,
     title: lastRecord.title,
@@ -168,19 +164,6 @@ function getAllCoins() {
 
 function getCoinHistory(coinId) {
   return chain.filter(r => r.coinId === coinId);
-}
-
-function getBalances() {
-  const bal = {};
-  for (const r of chain) {
-    if (r.type === 'MINT') {
-      bal[r.to] = (bal[r.to] || 0) + BASE_MINT_REWARD;
-    } else if (r.type === 'TRANSFER') {
-      bal[r.from] = (bal[r.from] || 0) - TRANSFER_FEE;
-      bal[r.to] = (bal[r.to] || 0) + TRANSFER_FEE;
-    }
-  }
-  return bal;
 }
 
 function broadcastToPeers(record) {
@@ -314,11 +297,9 @@ const apiServer = http.createServer((req, res) => {
       coins: getAllCoins(),
       blockCount: chain.length,
       lastHash,
-      balances: getBalances(),
       nextMintIn,
       mintInterval: MINT_INTERVAL_MS / 1000,
-      transferFee: TRANSFER_FEE,
-      mintReward: BASE_MINT_REWARD
+      transferFee: TRANSFER_FEE
     });
     return;
   }
