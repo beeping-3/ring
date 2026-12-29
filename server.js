@@ -16,14 +16,24 @@ for (let i = 0; i < args.length; i++) {
 }
 
 const CHAIN_FILE = 'chain.jsonl';
+const MINT_INTERVAL_MS = 30000;
+const MAX_DATA_BYTES = 126 * 1024;
+const BASE_MINT_REWARD = 50;
+const TRANSFER_FEE = 1;
+const MAX_MINTS_PER_ADDRESS = 1000000;
+
 let chain = [];
 let wsClients = new Set();
 let wsPeers = new Set();
+let lastMintTime = 0;
 
 function loadChain() {
   if (fs.existsSync(CHAIN_FILE)) {
     const lines = fs.readFileSync(CHAIN_FILE, 'utf8').split('\n').filter(l => l.trim());
     chain = lines.map(l => JSON.parse(l));
+    for (const r of chain) {
+      if (r.type === 'MINT' && r.timestamp > lastMintTime) lastMintTime = r.timestamp;
+    }
     console.log(`[BOOT] Loaded ${chain.length} blocks from ${CHAIN_FILE}`);
   } else {
     fs.writeFileSync(CHAIN_FILE, '');
@@ -78,6 +88,7 @@ function validateRecord(record) {
   if (typeof record.to !== 'string') return { ok: false, error: 'invalid to' };
   if (typeof record.prevHash !== 'string') return { ok: false, error: 'invalid prevHash' };
   if (typeof record.signature !== 'string') return { ok: false, error: 'invalid signature' };
+  if (record.sizeBytes > MAX_DATA_BYTES) return { ok: false, error: 'data too large (max 126 KB)' };
   if (record.index !== chain.length) return { ok: false, error: 'wrong index' };
   const expectedPrev = chain.length > 0 ? chain[chain.length - 1].hash : '0'.repeat(64);
   if (record.prevHash !== expectedPrev) return { ok: false, error: 'wrong prevHash' };
@@ -86,6 +97,11 @@ function validateRecord(record) {
     const existing = chain.find(r => r.coinId === record.coinId);
     if (existing) return { ok: false, error: 'coin already exists' };
     if (record.from !== record.to) return { ok: false, error: 'MINT from must equal to' };
+    const now = Date.now();
+    if (now - lastMintTime < MINT_INTERVAL_MS)
+      return { ok: false, error: 'mint cooldown, next mint in ' + Math.ceil((MINT_INTERVAL_MS - (now - lastMintTime)) / 1000) + 's' };
+    const mintedBy = chain.filter(r => r.type === 'MINT' && r.from === record.from).length;
+    if (mintedBy >= MAX_MINTS_PER_ADDRESS) return { ok: false, error: 'mint limit for address' };
   }
   if (record.type === 'TRANSFER') {
     const coinRecords = chain.filter(r => r.coinId === record.coinId);
@@ -100,6 +116,7 @@ function computeCoinMetrics(coinId) {
   const records = chain.filter(r => r.coinId === coinId);
   if (records.length === 0) return null;
   const mintRecord = records[0];
+  const lastRecord = records[records.length - 1];
   const now = Date.now();
   const creationTimestamp = mintRecord.timestamp;
   const ageSeconds = Math.floor((now - creationTimestamp) / 1000);
@@ -127,17 +144,20 @@ function computeCoinMetrics(coinId) {
     trust -= Math.min(0.2, (inactiveDays - 30) * 0.001);
   }
   trust = Math.max(0, Math.min(1.0 + records.length * 0.05, trust));
-  const last = records[records.length - 1];
+  const price = Math.round((BASE_MINT_REWARD * trust + weightBytes / 1024) * 100) / 100;
   return {
     coinId,
-    title: last.title,
+    title: lastRecord.title,
     trust: Math.round(trust * 100) / 100,
     weightBytes,
     layers,
     ageSeconds,
     ownersCount: uniqueOwners.size,
-    currentOwner: last.to,
-    creationTimestamp
+    currentOwner: lastRecord.to,
+    creationTimestamp,
+    mintIndex: mintRecord.index,
+    lastIndex: lastRecord.index,
+    price
   };
 }
 
@@ -148,6 +168,19 @@ function getAllCoins() {
 
 function getCoinHistory(coinId) {
   return chain.filter(r => r.coinId === coinId);
+}
+
+function getBalances() {
+  const bal = {};
+  for (const r of chain) {
+    if (r.type === 'MINT') {
+      bal[r.to] = (bal[r.to] || 0) + BASE_MINT_REWARD;
+    } else if (r.type === 'TRANSFER') {
+      bal[r.from] = (bal[r.from] || 0) - TRANSFER_FEE;
+      bal[r.to] = (bal[r.to] || 0) + TRANSFER_FEE;
+    }
+  }
+  return bal;
 }
 
 function broadcastToPeers(record) {
@@ -179,6 +212,7 @@ function connectToPeer(url) {
             if (v.ok) {
               rec.hash = hashRecord(rec);
               appendToChain(rec);
+              if (rec.type === 'MINT') lastMintTime = rec.timestamp;
               broadcastToPeers(rec);
             }
           }
@@ -191,6 +225,7 @@ function connectToPeer(url) {
           if (v.ok) {
             rec.hash = hashRecord(rec);
             appendToChain(rec);
+            if (rec.type === 'MINT') lastMintTime = rec.timestamp;
             broadcastToPeers(rec);
             console.log(`[P2P] Accepted block ${rec.index} from peer`);
           }
@@ -228,6 +263,7 @@ wss.on('connection', (ws) => {
         if (v.ok) {
           rec.hash = hashRecord(rec);
           appendToChain(rec);
+          if (rec.type === 'MINT') lastMintTime = rec.timestamp;
           broadcastToPeers(rec);
           console.log(`[BLOCK] Accepted block ${rec.index} (${rec.type} ${rec.coinId})`);
         } else {
@@ -272,7 +308,18 @@ const apiServer = http.createServer((req, res) => {
   const url = req.url.split('?')[0];
   if (req.method === 'GET' && url === '/api/network') {
     const lastHash = chain.length > 0 ? chain[chain.length - 1].hash : '0'.repeat(64);
-    sendJson(res, 200, { coins: getAllCoins(), blockCount: chain.length, lastHash });
+    const now = Date.now();
+    const nextMintIn = Math.max(0, Math.ceil((MINT_INTERVAL_MS - (now - lastMintTime)) / 1000));
+    sendJson(res, 200, {
+      coins: getAllCoins(),
+      blockCount: chain.length,
+      lastHash,
+      balances: getBalances(),
+      nextMintIn,
+      mintInterval: MINT_INTERVAL_MS / 1000,
+      transferFee: TRANSFER_FEE,
+      mintReward: BASE_MINT_REWARD
+    });
     return;
   }
   if (req.method === 'GET' && url.startsWith('/api/coin/')) {
@@ -300,6 +347,7 @@ const apiServer = http.createServer((req, res) => {
         }
         record.hash = hashRecord(record);
         appendToChain(record);
+        if (record.type === 'MINT') lastMintTime = record.timestamp;
         broadcastToPeers(record);
         console.log(`[BLOCK] Accepted block ${record.index} (${record.type} ${record.coinId})`);
         sendJson(res, 200, { ok: true, index: record.index, hash: record.hash });
