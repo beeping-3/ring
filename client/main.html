@@ -23,7 +23,7 @@ textarea { min-height: 100px; resize: vertical; }
 .panel { border: 1px solid #000000; padding: 16px; display: none; }
 .panel.active { display: block; }
 table { width: 100%; border-collapse: collapse; }
-th, td { border: 1px solid #cccccc; padding: 6px 8px; text-align: left; font-size: 13px; }
+th, td { border: 1px solid #cccccc; padding: 6px 8px; text-align: left; font-size: 13px; vertical-align: top; }
 th { background: #f4f4f4; font-weight: bold; }
 tr:hover td { background: #f4f4f4; }
 .form-row { margin-bottom: 12px; }
@@ -47,6 +47,9 @@ tr:hover td { background: #f4f4f4; }
 .copy-btn { padding: 2px 8px; font-size: 12px; }
 .mono { font-family: "Consolas", "Courier New", monospace; }
 .hidden { display: none; }
+.addr { word-break: break-all; max-width: 320px; font-size: 11px; }
+.toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+.toolbar input { width: 360px; }
 </style>
 </head>
 <body>
@@ -55,8 +58,10 @@ tr:hover td { background: #f4f4f4; }
   <div class="brand">RINGC</div>
   <div class="item">Server: <span id="serverStatus" class="status-off">Offline</span></div>
   <div class="item">Blocks: <span id="blockCount">-</span></div>
-  <div class="item">My Address: <span id="myAddress" class="mono">-</span> <button class="copy-btn" id="copyAddrBtn">Copy</button></div>
+  <div class="item">Next mint: <span id="nextMint">-</span></div>
+  <div class="item">My Address: <span id="myAddress" class="mono addr">-</span> <button class="copy-btn" id="copyAddrBtn">Copy</button></div>
   <div class="item">My Coins: <span id="myCoinsCount">-</span></div>
+  <div class="item"><button id="refreshBtn">Refresh</button></div>
 </div>
 
 <div class="tabs">
@@ -64,23 +69,30 @@ tr:hover td { background: #f4f4f4; }
   <button class="tab" data-tab="my">My Coins</button>
   <button class="tab" data-tab="create">Create Coin</button>
   <button class="tab" data-tab="verify">Verify .ring File</button>
+  <button class="tab" data-tab="balances">Balances</button>
 </div>
 
 <div id="panel-all" class="panel active">
+  <div class="toolbar">
+    <input type="text" id="searchCoins" placeholder="Search coinId / title / owner">
+  </div>
   <table id="allCoinsTable">
     <thead>
       <tr>
         <th>Coin ID</th>
-        <th>Trust</th>
-        <th>Weight (Bytes / Layers)</th>
-        <th>Age</th>
-        <th>Unique Owners</th>
         <th>Title</th>
+        <th>Trust</th>
+        <th>Weight / Layers</th>
+        <th>Age</th>
+        <th>Owners</th>
+        <th>Mint #</th>
+        <th>Last #</th>
+        <th>Price</th>
         <th>Current Owner</th>
       </tr>
     </thead>
     <tbody id="allCoinsBody">
-      <tr><td colspan="7">Loading...</td></tr>
+      <tr><td colspan="10">Loading...</td></tr>
     </tbody>
   </table>
 </div>
@@ -96,7 +108,7 @@ tr:hover td { background: #f4f4f4; }
     <input type="text" id="createTitle" placeholder="Enter public title">
   </div>
   <div class="form-row">
-    <label for="createContent">Secret Content</label>
+    <label for="createContent">Secret Content (max 126 KB)</label>
     <textarea id="createContent" placeholder="Enter secret content"></textarea>
   </div>
   <button id="createBtn">Create</button>
@@ -111,9 +123,16 @@ tr:hover td { background: #f4f4f4; }
   <div id="verifyResult"></div>
 </div>
 
+<div id="panel-balances" class="panel">
+  <table id="balTable">
+    <thead><tr><th>Address</th><th>Balance</th></tr></thead>
+    <tbody id="balBody"><tr><td colspan="2">Loading...</td></tr></tbody>
+  </table>
+</div>
+
 <script>
 (function() {
-  var state = { address: "", coins: [], myCoins: [], blocks: 0, serverOk: false };
+  var state = { address: "", coins: [], myCoins: [], blocks: 0, serverOk: false, nextMintIn: 0, fee: 0, reward: 0, balances: {} };
 
   function el(id) { return document.getElementById(id); }
 
@@ -142,6 +161,7 @@ tr:hover td { background: #f4f4f4; }
   }
 
   el("copyAddrBtn").addEventListener("click", function() { copyText(state.address); });
+  el("refreshBtn").addEventListener("click", function() { refreshAll(); });
 
   function formatAge(seconds) {
     if (seconds < 60) return seconds + "s";
@@ -153,12 +173,6 @@ tr:hover td { background: #f4f4f4; }
     return d + "d " + (h % 24) + "h";
   }
 
-  function shortId(id) {
-    if (!id) return "";
-    if (id.length <= 16) return id;
-    return id.substring(0, 10) + "..." + id.substring(id.length - 6);
-  }
-
   function escapeHtml(s) {
     if (!s) return "";
     return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -167,24 +181,37 @@ tr:hover td { background: #f4f4f4; }
   function renderAllCoins() {
     var body = el("allCoinsBody");
     if (!state.coins || state.coins.length === 0) {
-      body.innerHTML = "<tr><td colspan=\"7\">No coins yet</td></tr>";
+      body.innerHTML = "<tr><td colspan=\"10\">No coins yet</td></tr>";
       return;
     }
     var html = "";
     for (var i = 0; i < state.coins.length; i++) {
       var c = state.coins[i];
       html += "<tr>";
-      html += "<td class=\"mono\">" + shortId(c.coinId) + "</td>";
+      html += "<td class=\"mono addr\">" + escapeHtml(c.coinId) + "</td>";
+      html += "<td>" + escapeHtml(c.title) + "</td>";
       html += "<td>" + c.trust.toFixed(2) + "</td>";
       html += "<td>" + c.weightBytes + " / " + c.layers + "</td>";
       html += "<td>" + formatAge(c.ageSeconds) + "</td>";
       html += "<td>" + c.ownersCount + "</td>";
-      html += "<td>" + escapeHtml(c.title) + "</td>";
-      html += "<td class=\"mono\">" + shortId(c.currentOwner) + "</td>";
+      html += "<td>" + c.mintIndex + "</td>";
+      html += "<td>" + c.lastIndex + "</td>";
+      html += "<td>" + (c.price !== undefined ? c.price : "-") + "</td>";
+      html += "<td class=\"mono addr\">" + escapeHtml(c.currentOwner) + "</td>";
       html += "</tr>";
     }
     body.innerHTML = html;
+    filterCoins();
   }
+
+  function filterCoins() {
+    var q = (el("searchCoins").value || "").toLowerCase();
+    document.querySelectorAll("#allCoinsBody tr").forEach(function(tr) {
+      tr.style.display = tr.textContent.toLowerCase().indexOf(q) !== -1 ? "" : "none";
+    });
+  }
+
+  el("searchCoins").addEventListener("input", filterCoins);
 
   function renderMyCoins() {
     var list = el("myCoinsList");
@@ -197,7 +224,7 @@ tr:hover td { background: #f4f4f4; }
       var c = state.myCoins[i];
       html += "<div class=\"coin-item\" data-coinid=\"" + escapeHtml(c.coinId) + "\">";
       html += "<div class=\"coin-title\">" + escapeHtml(c.title) + "</div>";
-      html += "<div class=\"coin-meta\">Coin ID: " + shortId(c.coinId) + " | Trust: " + c.trust.toFixed(2) + " | Weight: " + c.weightBytes + " bytes / " + c.layers + " layers | Age: " + formatAge(c.ageSeconds) + "</div>";
+      html += "<div class=\"coin-meta\">Coin ID: <span class=\"mono addr\">" + escapeHtml(c.coinId) + "</span> | Trust: " + c.trust.toFixed(2) + " | Weight: " + c.weightBytes + " bytes / " + c.layers + " layers | Age: " + formatAge(c.ageSeconds) + " | Mint #" + c.mintIndex + " | Last #" + c.lastIndex + " | Price: " + (c.price !== undefined ? c.price : "-") + "</div>";
       html += "<div class=\"coin-actions\">";
       html += "<button class=\"btn-open\" data-coinid=\"" + escapeHtml(c.coinId) + "\">Open Content</button>";
       html += "<button class=\"btn-ring\" data-coinid=\"" + escapeHtml(c.coinId) + "\">Download .ring</button>";
@@ -251,7 +278,7 @@ tr:hover td { background: #f4f4f4; }
         }).then(function(r) { return r.json(); }).then(function(data) {
           if (data.ok) {
             msgEl.innerHTML = "<div class=\"msg\">Sent successfully</div>";
-            setTimeout(refreshAll, 500);
+            refreshAll();
           } else {
             msgEl.innerHTML = "<div class=\"msg err\">Error: " + escapeHtml(data.error || "unknown") + "</div>";
           }
@@ -294,6 +321,21 @@ tr:hover td { background: #f4f4f4; }
       });
   }
 
+  function renderBalances() {
+    var body = el("balBody");
+    var b = state.balances || {};
+    var keys = Object.keys(b);
+    if (keys.length === 0) {
+      body.innerHTML = "<tr><td colspan=\"2\">No balances</td></tr>";
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < keys.length; i++) {
+      html += "<tr><td class=\"mono addr\">" + escapeHtml(keys[i]) + "</td><td>" + b[keys[i]] + "</td></tr>";
+    }
+    body.innerHTML = html;
+  }
+
   function refreshAll() {
     fetch("/local/wallet")
       .then(function(r) { return r.json(); })
@@ -315,16 +357,22 @@ tr:hover td { background: #f4f4f4; }
         state.serverOk = true;
         state.coins = data.coins || [];
         state.blocks = data.blockCount || 0;
+        state.nextMintIn = data.nextMintIn || 0;
+        state.fee = data.transferFee || 0;
+        state.reward = data.mintReward || 0;
+        state.balances = data.balances || {};
         el("serverStatus").textContent = "Connected";
         el("serverStatus").className = "status-ok";
         el("blockCount").textContent = state.blocks;
+        el("nextMint").textContent = state.nextMintIn + "s";
         renderAllCoins();
+        renderBalances();
       })
       .catch(function() {
         state.serverOk = false;
         el("serverStatus").textContent = "Offline";
         el("serverStatus").className = "status-off";
-        el("allCoinsBody").innerHTML = "<tr><td colspan=\"7\">Server offline</td></tr>";
+        el("allCoinsBody").innerHTML = "<tr><td colspan=\"10\">Server offline</td></tr>";
       });
 
     fetch("/local/mycoins")
@@ -347,6 +395,7 @@ tr:hover td { background: #f4f4f4; }
     var msgEl = el("createMsg");
     if (!title) { msgEl.innerHTML = "<div class=\"msg err\">Title required</div>"; return; }
     if (!content) { msgEl.innerHTML = "<div class=\"msg err\">Secret content required</div>"; return; }
+    if (content.length > 126 * 1024) { msgEl.innerHTML = "<div class=\"msg err\">Content too large (max 126 KB)</div>"; return; }
     msgEl.innerHTML = "<div class=\"msg\">Creating coin...</div>";
     fetch("/local/mint", {
       method: "POST",
@@ -357,7 +406,7 @@ tr:hover td { background: #f4f4f4; }
         msgEl.innerHTML = "<div class=\"msg\">Coin created: " + escapeHtml(data.coinId) + "</div>";
         el("createTitle").value = "";
         el("createContent").value = "";
-        setTimeout(refreshAll, 500);
+        refreshAll();
       } else {
         msgEl.innerHTML = "<div class=\"msg err\">Error: " + escapeHtml(data.error || "unknown") + "</div>";
       }
@@ -403,7 +452,6 @@ tr:hover td { background: #f4f4f4; }
   });
 
   refreshAll();
-  setInterval(refreshAll, 3000);
 })();
 </script>
 </body>
