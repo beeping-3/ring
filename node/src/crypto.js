@@ -12,7 +12,7 @@ export function canonical(obj) {
 }
 
 export function addressFromPubkey(pubkeyHex) {
-  const hash = sha256(Buffer.from(pubkeyHex, 'hex'));
+  const hash = sha256(pubkeyHex);
   return 'RNG' + hash.slice(0, 40);
 }
 
