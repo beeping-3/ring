@@ -59,6 +59,7 @@ tr:hover td { background: #f4f4f4; }
   <div class="item">Server: <span id="serverStatus" class="status-off">Offline</span></div>
   <div class="item">Blocks: <span id="blockCount">-</span></div>
   <div class="item">Next mint: <span id="nextMint">-</span></div>
+  <div class="item">Transfer fee: <span id="feeVal">-</span></div>
   <div class="item">My Address: <span id="myAddress" class="mono addr">-</span> <button class="copy-btn" id="copyAddrBtn">Copy</button></div>
   <div class="item">My Coins: <span id="myCoinsCount">-</span></div>
   <div class="item"><button id="refreshBtn">Refresh</button></div>
@@ -69,7 +70,6 @@ tr:hover td { background: #f4f4f4; }
   <button class="tab" data-tab="my">My Coins</button>
   <button class="tab" data-tab="create">Create Coin</button>
   <button class="tab" data-tab="verify">Verify .ring File</button>
-  <button class="tab" data-tab="balances">Balances</button>
 </div>
 
 <div id="panel-all" class="panel active">
@@ -123,16 +123,9 @@ tr:hover td { background: #f4f4f4; }
   <div id="verifyResult"></div>
 </div>
 
-<div id="panel-balances" class="panel">
-  <table id="balTable">
-    <thead><tr><th>Address</th><th>Balance</th></tr></thead>
-    <tbody id="balBody"><tr><td colspan="2">Loading...</td></tr></tbody>
-  </table>
-</div>
-
 <script>
 (function() {
-  var state = { address: "", coins: [], myCoins: [], blocks: 0, serverOk: false, nextMintIn: 0, fee: 0, reward: 0, balances: {} };
+  var state = { address: "", coins: [], myCoins: [], blocks: 0, serverOk: false, nextMintIn: 0, fee: 0 };
 
   function el(id) { return document.getElementById(id); }
 
@@ -321,21 +314,6 @@ tr:hover td { background: #f4f4f4; }
       });
   }
 
-  function renderBalances() {
-    var body = el("balBody");
-    var b = state.balances || {};
-    var keys = Object.keys(b);
-    if (keys.length === 0) {
-      body.innerHTML = "<tr><td colspan=\"2\">No balances</td></tr>";
-      return;
-    }
-    var html = "";
-    for (var i = 0; i < keys.length; i++) {
-      html += "<tr><td class=\"mono addr\">" + escapeHtml(keys[i]) + "</td><td>" + b[keys[i]] + "</td></tr>";
-    }
-    body.innerHTML = html;
-  }
-
   function refreshAll() {
     fetch("/local/wallet")
       .then(function(r) { return r.json(); })
@@ -359,14 +337,12 @@ tr:hover td { background: #f4f4f4; }
         state.blocks = data.blockCount || 0;
         state.nextMintIn = data.nextMintIn || 0;
         state.fee = data.transferFee || 0;
-        state.reward = data.mintReward || 0;
-        state.balances = data.balances || {};
         el("serverStatus").textContent = "Connected";
         el("serverStatus").className = "status-ok";
         el("blockCount").textContent = state.blocks;
         el("nextMint").textContent = state.nextMintIn + "s";
+        el("feeVal").textContent = state.fee;
         renderAllCoins();
-        renderBalances();
       })
       .catch(function() {
         state.serverOk = false;
