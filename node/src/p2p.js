@@ -5,7 +5,7 @@ import { applyNextBlock } from './minter.js';
 const SELF_URL = (process.env.PUBLIC_URL || `http://127.0.0.1:${CONFIG.API_PORT}`).replace(/\/$/, '');
 const PEERS = process.env.PEERS ? process.env.PEERS.split(',').map(s => s.trim()).filter(Boolean) : [];
 
-let peerSet = new Set(PEERS.map(normalize));
+let peerSet = new Set(PEERS.map(normalize).filter(Boolean));
 
 function log(...args) {
   console.log('[p2p]', ...args);
@@ -40,10 +40,6 @@ export function selfUrl() {
   return SELF_URL;
 }
 
-function getAllBlocks() {
-  return db.prepare('SELECT * FROM blocks ORDER BY idx ASC').all();
-}
-
 function getLatestBlock() {
   return db.prepare('SELECT * FROM blocks ORDER BY idx DESC LIMIT 1').get() || null;
 }
@@ -69,35 +65,57 @@ async function httpJson(url, method, body) {
 }
 
 export async function gossipPeers() {
-  for (const peer of Array.from(peerSet).slice(0, 5)) {
+  const peers = Array.from(peerSet).slice(0, 5);
+  log('gossip: checking', peers.length, 'peers');
+  for (const peer of peers) {
     const url = SELF_URL ? `${peer}/p2p/peers?url=${encodeURIComponent(SELF_URL)}` : `${peer}/p2p/peers`;
+    log('gossip: GET', url);
     const r = await httpJson(url, 'GET');
-    if (!r.ok || !r.data || !Array.isArray(r.data.peers)) continue;
-    for (const p of r.data.peers) addPeer(p);
+    if (!r.ok) {
+      log('gossip: failed from', peer, 'status', r.status, r.error || '');
+      continue;
+    }
+    log('gossip: got peers from', peer, r.data && r.data.peers ? r.data.peers.length : '?');
+    if (r.data && Array.isArray(r.data.peers)) {
+      for (const p of r.data.peers) addPeer(p);
+    }
   }
 }
 
 export async function syncWithPeers() {
   const local = db.prepare('SELECT idx FROM blocks ORDER BY idx DESC LIMIT 1').get();
   const localHeight = local ? local.idx : -1;
-
-  for (const peer of Array.from(peerSet).slice(0, 5)) {
-    const r = await httpJson(peer + `/p2p/blocks?from=${localHeight + 1}&limit=50`, 'GET');
-    if (!r.ok || !r.data || !Array.isArray(r.data.blocks) || r.data.blocks.length === 0) continue;
-    log(`sync from ${peer}: got ${r.data.blocks.length} blocks`);
+  const peers = Array.from(peerSet).slice(0, 5);
+  log('sync: local height =', localHeight, ', checking', peers.length, 'peers');
+  for (const peer of peers) {
+    const url = peer + `/p2p/blocks?from=${localHeight + 1}&limit=50`;
+    log('sync: GET', url);
+    const r = await httpJson(url, 'GET');
+    if (!r.ok) {
+      log('sync: failed from', peer, 'status', r.status, r.error || '');
+      continue;
+    }
+    if (!r.data || !Array.isArray(r.data.blocks)) {
+      log('sync: bad response from', peer, JSON.stringify(r.data).slice(0, 200));
+      continue;
+    }
+    log('sync: got', r.data.blocks.length, 'blocks from', peer);
+    if (r.data.blocks.length === 0) continue;
     for (const b of r.data.blocks) {
+      log('sync: applying block', b.idx, b.hash.slice(0, 12));
       const res = applyNextBlock(b);
       if (!res.ok) {
-        log('sync block', b.idx, 'rejected:', res.error);
+        log('sync: block', b.idx, 'rejected:', res.error);
         break;
       }
-      log('sync applied block', b.idx);
+      log('sync: block', b.idx, 'applied ok');
     }
   }
 }
 
 export async function broadcastTx(tx) {
   const peers = Array.from(peerSet).slice(0, 5);
+  log('broadcast tx to', peers.length, 'peers');
   await Promise.all(peers.map(p => httpJson(p + '/p2p/tx', 'POST', tx)));
 }
 
