@@ -140,6 +140,22 @@ export function startApi(onNewTx) {
     res.json({ nonce: Math.max(confirmed, maxPending + 1), confirmed_nonce: confirmed });
   });
 
+  app.get('/txs/:addr', (req, res) => {
+    const addr = req.params.addr;
+    const rows = db.prepare(
+      'SELECT type, from_addr, to_addr, amount_sat, data, nonce, block_idx FROM txs WHERE to_addr = ? OR from_addr = ? ORDER BY rowid DESC LIMIT 200'
+    ).all(addr, addr);
+    res.json({ txs: rows.map(r => ({
+      type: r.type,
+      from_addr: r.from_addr,
+      to_addr: r.to_addr,
+      amount_sat: r.amount_sat,
+      data: r.data || '',
+      nonce: r.nonce,
+      confirmed: r.block_idx !== null,
+    })) });
+  });
+
   app.get('/supply', (_req, res) => {
     const blocks = db.prepare('SELECT reward FROM blocks').all();
     let minted = 0n;
