@@ -1,0 +1,3 @@
+C:/Users/jannnmg/Desktop/jwd/wallet/build/CMakeFiles/ringcoin-wallet.dir
+C:/Users/jannnmg/Desktop/jwd/wallet/build/CMakeFiles/edit_cache.dir
+C:/Users/jannnmg/Desktop/jwd/wallet/build/CMakeFiles/rebuild_cache.dir
