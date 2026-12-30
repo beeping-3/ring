@@ -59,7 +59,8 @@ async function httpJson(url, method, body) {
 
 export async function gossipPeers() {
   for (const peer of randomPeers(3)) {
-    const r = await httpJson(peer + '/peers', 'GET');
+    const url = SELF_URL ? `${peer}/peers?url=${encodeURIComponent(SELF_URL)}` : `${peer}/peers`;
+    const r = await httpJson(url, 'GET');
     if (!r.ok || !r.data || !Array.isArray(r.data.peers)) continue;
     touchPeer(peer);
     for (const p of r.data.peers) addPeer(p);
