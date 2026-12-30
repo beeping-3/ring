@@ -19,10 +19,6 @@ import {
   broadcastBlock,
 } from './p2p.js';
 
-function log(...args) {
-  console.log('[api]', ...args);
-}
-
 function computePendingDelta(addr) {
   const rows = db.prepare(
     'SELECT type, from_addr, to_addr, amount_sat FROM txs WHERE block_idx IS NULL AND (from_addr = ? OR to_addr = ?)'
@@ -46,10 +42,7 @@ function computePendingDelta(addr) {
 
 export function submitTransaction(rawTx) {
   const check = normalizeAndVerifyTx(rawTx);
-  if (!check.ok) {
-    log('submitTransaction rejected:', check.error);
-    return { ok: false, status: 400, error: check.error };
-  }
+  if (!check.ok) return { ok: false, status: 400, error: check.error };
 
   const { tx, txid, amountSat } = check;
 
@@ -102,7 +95,6 @@ export function submitTransaction(rawTx) {
       txid, tx.type, tx.from, tx.to, amountSat.toString(), tx.data, tx.nonce, tx.pubkey, tx.signature
     );
 
-    log('submitTransaction accepted:', txid.slice(0, 12), tx.type, amountSat.toString());
     return { ok: true, status: 200, txid, tx };
   });
 }
@@ -110,11 +102,6 @@ export function submitTransaction(rawTx) {
 export function startApi() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
-
-  app.use((req, _res, next) => {
-    if (req.path.startsWith('/p2p/')) log('P2P', req.method, req.path);
-    next();
-  });
 
   app.get('/health', (_req, res) => {
     const last = db.prepare('SELECT idx, hash FROM blocks ORDER BY idx DESC LIMIT 1').get();
@@ -218,10 +205,7 @@ export function startApi() {
 
   app.get('/p2p/peers', (req, res) => {
     const incoming = req.query.url;
-    if (incoming) {
-      const added = addPeer(String(incoming));
-      if (added) log('learned new peer:', incoming);
-    }
+    if (incoming) addPeer(String(incoming));
     res.json({ peers: getPeerList() });
   });
 
@@ -240,16 +224,11 @@ export function startApi() {
 
   app.post('/p2p/block', (req, res) => {
     const result = applyNextBlock(req.body);
-    if (result.ok && !result.duplicate) {
-      log('accepted p2p block', req.body.idx);
-      broadcastBlock(req.body).catch(() => {});
-    } else if (!result.ok) {
-      log('rejected p2p block', req.body && req.body.idx, result.error);
-    }
+    if (result.ok && !result.duplicate) broadcastBlock(req.body).catch(() => {});
     res.json({ ok: true });
   });
 
   app.listen(CONFIG.API_PORT, () => {
-    log('HTTP API listening on port', CONFIG.API_PORT);
+    console.log(`[node] listening on ${CONFIG.API_PORT}`);
   });
 }
