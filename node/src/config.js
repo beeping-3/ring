@@ -10,7 +10,7 @@ export const CONFIG = {
   API_PORT: Number(process.env.API_PORT || 3001),
   P2P_PORT: Number(process.env.P2P_PORT || 6001),
   ADDRESS_PREFIX: 'RNG',
-  GENESIS_ADDRESS: 'RNGb4dbfa394e2324a343a22172f8ed6f489652c71a',
+  GENESIS_ADDRESS: 'RNGa5e9d90c23fcf440fb96990dbdef090447333970',
   MAX_TX_PER_BLOCK: 250,
   MAX_SYNC_BATCH: 200,
   DEBUG: process.env.RING_DEBUG === '1',
