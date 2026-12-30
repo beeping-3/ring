@@ -10,7 +10,18 @@ import {
   normalizeAndVerifyTx,
 } from './state.js';
 import { applyNextBlock } from './minter.js';
-import { broadcast, getPeerCount, getPeerList, responseLatestMsg } from './p2p.js';
+import {
+  addPeer,
+  getPeerCount,
+  getPeerList,
+  selfUrl,
+  broadcastTx,
+  broadcastBlock,
+} from './p2p.js';
+
+function log(...args) {
+  console.log('[api]', ...args);
+}
 
 function computePendingDelta(addr) {
   const rows = db.prepare(
@@ -35,7 +46,10 @@ function computePendingDelta(addr) {
 
 export function submitTransaction(rawTx) {
   const check = normalizeAndVerifyTx(rawTx);
-  if (!check.ok) return { ok: false, status: 400, error: check.error };
+  if (!check.ok) {
+    log('submitTransaction rejected:', check.error);
+    return { ok: false, status: 400, error: check.error };
+  }
 
   const { tx, txid, amountSat } = check;
 
@@ -88,6 +102,7 @@ export function submitTransaction(rawTx) {
       txid, tx.type, tx.from, tx.to, amountSat.toString(), tx.data, tx.nonce, tx.pubkey, tx.signature
     );
 
+    log('submitTransaction accepted:', txid.slice(0, 12), tx.type, amountSat.toString());
     return { ok: true, status: 200, txid, tx };
   });
 }
@@ -95,6 +110,11 @@ export function submitTransaction(rawTx) {
 export function startApi() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
+
+  app.use((req, _res, next) => {
+    if (req.path.startsWith('/p2p/')) log('P2P', req.method, req.path);
+    next();
+  });
 
   app.get('/health', (_req, res) => {
     const last = db.prepare('SELECT idx, hash FROM blocks ORDER BY idx DESC LIMIT 1').get();
@@ -105,6 +125,7 @@ export function startApi() {
       tip: last ? last.hash : null,
       pending: Number(pending),
       peers: getPeerCount(),
+      self: selfUrl(),
     });
   });
 
@@ -184,21 +205,51 @@ export function startApi() {
   app.post('/tx', (req, res) => {
     const result = submitTransaction(req.body);
     if (!result.ok) return res.status(result.status).json({ error: result.error, expected: result.expected });
-    if (!result.duplicate) {
-      const msg = { type: 2, data: JSON.stringify([{ tx: result.tx }]) };
-      broadcast({ type: 2, data: JSON.stringify([]) });
-    }
+    if (!result.duplicate) broadcastTx(result.tx).catch(() => {});
     res.json({ ok: true, txid: result.txid, status: 'pending' });
   });
 
   app.post('/block', (req, res) => {
     const result = applyNextBlock(req.body);
     if (!result.ok) return res.status(400).json(result);
-    if (!result.duplicate) broadcast(responseLatestMsg(req.body));
+    if (!result.duplicate) broadcastBlock(req.body).catch(() => {});
+    res.json({ ok: true });
+  });
+
+  app.get('/p2p/peers', (req, res) => {
+    const incoming = req.query.url;
+    if (incoming) {
+      const added = addPeer(String(incoming));
+      if (added) log('learned new peer:', incoming);
+    }
+    res.json({ peers: getPeerList() });
+  });
+
+  app.get('/p2p/blocks', (req, res) => {
+    const from = Math.max(0, Number(req.query.from || 0));
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit || 50)));
+    const rows = db.prepare('SELECT * FROM blocks WHERE idx >= ? ORDER BY idx ASC LIMIT ?').all(from, limit);
+    res.json({ blocks: rows });
+  });
+
+  app.post('/p2p/tx', (req, res) => {
+    const result = submitTransaction(req.body);
+    if (result.ok && !result.duplicate) broadcastTx(result.tx).catch(() => {});
+    res.json({ ok: true });
+  });
+
+  app.post('/p2p/block', (req, res) => {
+    const result = applyNextBlock(req.body);
+    if (result.ok && !result.duplicate) {
+      log('accepted p2p block', req.body.idx);
+      broadcastBlock(req.body).catch(() => {});
+    } else if (!result.ok) {
+      log('rejected p2p block', req.body && req.body.idx, result.error);
+    }
     res.json({ ok: true });
   });
 
   app.listen(CONFIG.API_PORT, () => {
-    if (CONFIG.DEBUG) console.log(`[api] :${CONFIG.API_PORT}`);
+    log('HTTP API listening on port', CONFIG.API_PORT);
   });
 }
