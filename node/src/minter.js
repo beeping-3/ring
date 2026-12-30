@@ -284,9 +284,6 @@ export function reorgToChain(remoteBlocks) {
       };
       const expectedHash = sha256(canonical(header));
       if (expectedHash !== b.hash) return false;
-
-      const expectedValidator = selectValidator(b.prev_hash, b.idx);
-      if (!expectedValidator || expectedValidator !== b.validator) return false;
     }
 
     const orphanedTxs = [];
@@ -301,6 +298,9 @@ export function reorgToChain(remoteBlocks) {
     db.prepare('DELETE FROM blocks WHERE idx > ?').run(common.idx);
 
     for (const b of toApply) {
+      const expectedValidator = selectValidator(b.prev_hash, b.idx);
+      if (!expectedValidator || expectedValidator !== b.validator) return false;
+
       let txs = [];
       try { txs = JSON.parse(b.txs_json || '[]'); } catch (_) {}
       let totalFees = 0n;
